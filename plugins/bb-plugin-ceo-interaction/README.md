@@ -1,38 +1,29 @@
-# bb-plugin-ceo-interaction
+# CEO
 
-A headless instructional BB plugin. It adds no UI, CLI, storage, or services —
-its entire surface is a single agent skill, `ceo-interaction`, that BB injects
-into agent threads.
+A BB dashboard for managing your AI agent organization. Open **CEO** from the sidebar.
 
-The skill encodes how an agent works with its user as a CEO:
+- **All agents:** live state across all projects, including hidden and child threads, latest updates, project and provider, search, and project filters.
+- **Needs attention:** pending input requests, errors, failed queued work, and goals blocked by dependencies, token budget, or usage limits.
+- **Goals:** actual durable agent goals, their status, and the expected outcomes you record.
+- **My team:** agents you choose to track, with names, roles, priorities, review dates, expected outcomes, and manager notes.
+- **Agent brief:** current goal and token usage, work plan, latest assistant update, and links to the agent and its parent.
 
-- **Steering** — agent output is a best-effort proposal; the CEO's corrections
-  are ground truth, applied immediately.
-- **Ask-or-act rule** — a four-condition test for when CEO input genuinely
-  changes the outcome versus when to act and note the default taken.
-- **Right questions** — one decision per question, recommended default
-  attached, related questions batched, batch capped at five, prioritized.
-- **Kickoff interviews** — when intent is ambiguous or a new project/thread
-  starts, batch questions grouped by theme, defaults attached, one follow-up
-  round, then write the understood intent back before starting.
-- **Conclusion-first reports** — outcome in the first sentence; then decisions
-  made and why, changes, risks and blockers, next step.
+Team records persist in BB's plugin storage. They are management notes: saving them does not send instructions or create work. Use **Open agent thread** to give instructions or answer a question. Removing a team record does not stop or delete the agent. Archived and deleted threads are excluded from the dashboard; their stored records are retained and reappear if the thread is unarchived.
 
-## Layout
+A dashboard agent is a BB thread, not a process or human employee. Provider-managed background agents appear as a count on their parent. Threads outside this BB installation are not included.
 
-- `server.ts` — minimal required backend entry; registers nothing.
-- `skills/ceo-interaction/SKILL.md` — the skill content. BB imports every
-  `skills/<name>/SKILL.md` into agent threads as the plugin skills tier.
+State refreshes after lifecycle/output events (coalesced), on window focus, and every 15 seconds while visible. Goals come from the current SDK's `timeline.extensionStates.goal`. Goal summaries and update previews are cached and invalidated on thread events. Failed goal reads are shown as unavailable; a failed inventory refresh retains the last snapshot. Inventory pages through up to 10,000 non-archived threads and displays a notice if capped. Counts describe the whole snapshot; search and project filters apply to lists.
 
-## Install
+The existing `ceo-interaction` collaboration skill remains available. `skills/ceo-dashboard/SKILL.md` documents the dashboard's RPC surface.
 
-```
-npm install
-bb plugin install .
+## Development
+
+```sh
+npm install --include=dev --ignore-scripts
+npm test
+npm run typecheck
+bb plugin build .
+bb plugin install . --yes
 ```
 
-After editing the skill, reload:
-
-```
-bb plugin reload ceo-interaction
-```
+Tests cover goal extraction and failure states, hidden inventory and pagination, cache invalidation, persistence across reload, validation, dashboard filtering, brief navigation, and saving a team record. The test harness imports SQLite but these tests do not open a native database.
