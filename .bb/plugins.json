@@ -1,0 +1,23 @@
+{
+  "$schema": "https://getbb.app/schemas/plugins.schema.json",
+  "schemaVersion": 1,
+  "name": "bb-lab",
+  "plugins": [
+    {
+      "name": "council",
+      "source": "./plugins/council"
+    },
+    {
+      "name": "usage-hud",
+      "source": "./plugins/bb-plugin-usage-hud"
+    },
+    {
+      "name": "ceo-interaction",
+      "source": "./plugins/bb-plugin-ceo-interaction"
+    },
+    {
+      "name": "review-desk",
+      "source": "./plugins/review-desk"
+    }
+  ]
+}
