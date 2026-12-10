@@ -44,6 +44,29 @@ selected workspace. It does not silently substitute models or omit seats.
 GLM and DeepSeek retain the preset's permission to edit when the question calls
 for changes; Codex and Claude are read-only.
 
+## Custom seats
+
+When the user names specific agents or models, pass them instead of the
+preset, using the same seat syntax as `bb council create`:
+
+```sh
+python3 <skill-directory>/scripts/launch.py --question-file <question-file> \
+  --seats fable=claude-code=claude-fable-5-2,astra=codex=gpt-6-astra,sol=codex=gpt-6.1-sol \
+  --chief sol
+```
+
+Each entry is `handle=provider[=model][:edit]`: a 1–24 character lowercase
+handle, a provider ID, an optional model (omitted means the provider's default
+on that machine), and `:edit` to let the seat edit files. Use 2–8 seats.
+`--chief` defaults to the first seat. The server checks every provider and
+model on the selected environment's machine and fails with the seat's name if
+one is unavailable; report that failure rather than retrying with another model.
+
+Pass `--environment <id>` to run the seats in a specific workspace, for example
+one on another machine when the material must stay there. The environment must
+belong to `--project`. `bb council create ... --environment <id>` does the
+same for a council you convene later with `bb council convene`.
+
 ## Follow-up
 
 Use `bb council show <id>` for the transcript and `bb council say <id> <message>`

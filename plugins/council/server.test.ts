@@ -140,3 +140,79 @@ describe("four-seat launcher", () => {
     expect(sdk.callsTo("threads.spawn")).toHaveLength(4);
   });
 });
+
+describe("chosen environment and custom seats", () => {
+  const customSeats = [
+    { handle: "fable", providerId: "claude-code", model: "claude-code-default" },
+    { handle: "sol", providerId: "codex", model: "codex-default", canEdit: true },
+  ];
+
+  it("stores a create environmentId and spawns every seat there on convene", async () => {
+    const { rpc, sdk } = await setupLaunch();
+    const created = await rpc.callRpc("councils_create", { ...input, environmentId: "workspace", seats: customSeats, chief: "sol" }) as { council: { id: string; environmentId: string } };
+    expect(created.council.environmentId).toBe("workspace");
+    await rpc.callRpc("councils_convene", { councilId: created.council.id, question: "What is 2+2?" });
+    const spawns = sdk.callsTo("threads.spawn");
+    expect(spawns).toHaveLength(2);
+    for (const call of spawns) expect(call[0]).toMatchObject({ environment: { type: "reuse", environmentId: "workspace" } });
+    expect(sdk.callsTo("providers.list")).toContainEqual([{ environmentId: "workspace" }]);
+  });
+
+  it("accepts --environment on the CLI", async () => {
+    const { rpc } = await setupLaunch();
+    const result = await rpc.runCli(["create", "--title", "T", "--project", "project", "--environment", "workspace",
+      "--seats", "fable=claude-code,sol=codex:edit", "--chief", "sol"]);
+    expect(result).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("in environment workspace") });
+    const [summary] = (await rpc.callRpc("councils_list", null) as { councils: { id: string }[] }).councils;
+    expect(await rpc.callRpc("councils_get", { councilId: summary.id })).toMatchObject({
+      council: { environmentId: "workspace", chief: "sol" },
+      seats: [{ handle: "fable", model: "claude-code-default" }, { handle: "sol", model: "codex-default", canEdit: true }],
+    });
+  });
+
+  it("rejects an unknown environment or one from another project instead of ignoring it", async () => {
+    const { rpc, sdk } = await setupLaunch();
+    await expect(rpc.callRpc("councils_create", { ...input, environmentId: "workspace", projectId: "other", seats: customSeats, chief: "sol" }))
+      .rejects.toThrow("does not belong to project other");
+    sdk.stub("environments.get", async () => { throw new Error("environment not found"); });
+    await expect(rpc.callRpc("councils_create", { ...input, environmentId: "missing", seats: customSeats, chief: "sol" }))
+      .rejects.toThrow("Environment missing was not found");
+    expect(await rpc.callRpc("councils_list", null)).toEqual({ councils: [] });
+  });
+
+  it("launches a custom roster and chief, resolving default models on the environment", async () => {
+    const { rpc, sdk } = await setupLaunch();
+    const result = await rpc.callRpc("councils_launch", {
+      ...launchInput, chief: "sol",
+      seats: [{ handle: "fable", providerId: "claude-code" }, { handle: "astra", providerId: "codex" }, { handle: "sol", providerId: "codex", model: "codex-default" }],
+    }) as { council: { id: string } };
+    expect(result).toMatchObject({ council: { chief: "sol", environmentId: "workspace" }, failures: [] });
+    expect(await rpc.callRpc("councils_get", { councilId: result.council.id })).toMatchObject({ seats: [
+      { handle: "fable", providerId: "claude-code", model: "claude-code-default", isChief: false },
+      { handle: "astra", providerId: "codex", model: "codex-default", isChief: false },
+      { handle: "sol", providerId: "codex", model: "codex-default", isChief: true },
+    ] });
+    expect(sdk.callsTo("threads.spawn")).toHaveLength(3);
+  });
+
+  it("fails a custom launch on an unavailable model without substituting or creating anything", async () => {
+    const { rpc, sdk } = await setupLaunch();
+    await expect(rpc.callRpc("councils_launch", {
+      ...launchInput, chief: "sol",
+      seats: [{ handle: "fable", providerId: "claude-code" }, { handle: "sol", providerId: "codex", model: "gpt-missing" }],
+    })).rejects.toThrow("Seat @sol: gpt-missing is unavailable from codex in environment workspace");
+    expect(await rpc.callRpc("councils_list", null)).toEqual({ councils: [] });
+    expect(sdk.callsTo("threads.spawn")).toHaveLength(0);
+  });
+
+  it("validates an added seat against the council's environment", async () => {
+    const { rpc } = await setupLaunch();
+    const created = await rpc.callRpc("councils_create", { ...input, environmentId: "workspace", seats: customSeats, chief: "sol" }) as { council: { id: string } };
+    await expect(rpc.callRpc("councils_add_seat", { councilId: created.council.id, seat: { handle: "x", providerId: "codex", model: "gpt-missing" }, brief: "none" }))
+      .rejects.toThrow("gpt-missing is unavailable");
+    await rpc.callRpc("councils_add_seat", { councilId: created.council.id, seat: { handle: "y", providerId: "codex" }, brief: "none" });
+    expect(await rpc.callRpc("councils_get", { councilId: created.council.id })).toMatchObject({
+      seats: [{ handle: "fable" }, { handle: "sol" }, { handle: "y", model: "codex-default" }],
+    });
+  });
+});

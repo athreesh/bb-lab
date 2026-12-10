@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { DEFAULT_SEATS, DEFAULT_CHIEF, DEFAULT_TURNS } from "./lib/default-roster";
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import { HANDLE_RE, REASONING_LEVELS, MAX_TURNS, turnsSchema, seatInputSchema, createCouncilInputSchema, describeInputIssues } from "./lib/council-input";
+import { HANDLE_RE, REASONING_LEVELS, MAX_TURNS, handleSchema, turnsSchema, seatInputSchema, createCouncilInputSchema, describeInputIssues } from "./lib/council-input";
 
 // ---------------------------------------------------------------------------
 // Wire schemas (shared with app.tsx through type-only imports)
@@ -128,6 +128,10 @@ const launchInputSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   question: textSchema,
   turns: turnsSchema.optional(),
+  /** Custom roster; omitted means the four-seat preset. */
+  seats: z.array(seatInputSchema).min(2).max(8).optional(),
+  /** Chief handle; defaults to the preset chief, or the first custom seat. */
+  chief: handleSchema.optional(),
 });
 const deliveryFailureSchema = z.object({ handle: z.string(), error: z.string() });
 
@@ -504,9 +508,9 @@ export default async function plugin(bb: BbPluginApi) {
     return typeof value === "string" && (REASONING_LEVELS as readonly string[]).includes(value);
   }
 
-  async function providerDirectory(): Promise<Map<string, { available: boolean }>> {
+  async function providerDirectory(environmentId: string | null = null): Promise<Map<string, { available: boolean }>> {
     const map = new Map<string, { available: boolean }>();
-    for (const provider of await bb.sdk.providers.list()) {
+    for (const provider of await bb.sdk.providers.list(environmentId === null ? undefined : { environmentId })) {
       map.set(provider.id, { available: provider.available });
     }
     return map;
@@ -566,7 +570,7 @@ export default async function plugin(bb: BbPluginApi) {
         await sendText(fresh.thread_id, text);
         return;
       }
-      const providers = await providerDirectory();
+      const providers = await providerDirectory(freshCouncil.environment_id);
       if (!providers.has(fresh.provider_id)) throw new Error(`unknown provider ${fresh.provider_id}`);
       const thread = await bb.sdk.threads.spawn({
         projectId: freshCouncil.project_id,
@@ -748,19 +752,58 @@ export default async function plugin(bb: BbPluginApi) {
 
   // -- Debate operations (shared by RPC and CLI) -----------------------------
 
-  async function opCreate(input: { title: string; projectId: string; seats: SeatInput[]; chief: string; defaultTurns: number }): Promise<CouncilRow> {
+  // Validates an environment for the project and every seat's provider and
+  // model on that environment's machine. Resolves an omitted model to the
+  // provider's default there. Never substitutes a model or drops a seat.
+  async function resolveRoster(projectId: string, environmentId: string, requested: readonly SeatInput[]): Promise<SeatInput[]> {
+    let environment: Awaited<ReturnType<typeof bb.sdk.environments.get>>;
+    try {
+      environment = await bb.sdk.environments.get({ environmentId });
+    } catch (cause) {
+      throw new Error(`Environment ${environmentId} was not found: ${errorMessage(cause)}`);
+    }
+    if (environment.projectId !== projectId) {
+      throw new Error(`Environment ${environmentId} does not belong to project ${projectId}.`);
+    }
+    if (environment.status !== "ready") throw new Error(`Environment ${environmentId} is not ready yet.`);
+    const providers = await bb.sdk.providers.list({ environmentId });
+    const catalogs = new Map<string, Awaited<ReturnType<typeof bb.sdk.providers.models>>["models"]>();
+    const roster: SeatInput[] = [];
+    for (const seat of requested) {
+      if (!providers.some((provider) => provider.id === seat.providerId && provider.available)) {
+        throw new Error(`Seat @${seat.handle} requires ${seat.providerId}, which is unavailable in environment ${environmentId}.`);
+      }
+      let models = catalogs.get(seat.providerId);
+      if (models === undefined) {
+        models = (await bb.sdk.providers.models({ providerId: seat.providerId, environmentId })).models;
+        catalogs.set(seat.providerId, models);
+      }
+      const model = seat.model || models.find((entry) => entry.isDefault)?.model;
+      if (!model || !models.some((entry) => entry.model === model)) {
+        throw new Error(`Seat @${seat.handle}: ${seat.model || "the default model"} is unavailable from ${seat.providerId} in environment ${environmentId}.`);
+      }
+      roster.push({ ...seat, model });
+    }
+    return roster;
+  }
+
+  async function opCreate(input: { title: string; projectId: string; environmentId?: string; seats: SeatInput[]; chief: string; defaultTurns: number }): Promise<CouncilRow> {
     // The CLI and RPC must enforce the same rules before writing any rows.
     const parsed = createCouncilInputSchema.safeParse(input);
     if (!parsed.success) throw new Error(describeInputIssues(parsed.error));
     input = { ...parsed.data, defaultTurns: parsed.data.defaultTurns ?? 8 };
-    const providers = await providerDirectory();
-    for (const s of input.seats) {
-      if (!providers.has(s.providerId)) throw new Error(`Seat @${s.handle}: unknown provider ${s.providerId}`);
+    if (input.environmentId !== undefined) {
+      input.seats = await resolveRoster(input.projectId, input.environmentId, input.seats);
+    } else {
+      const providers = await providerDirectory();
+      for (const s of input.seats) {
+        if (!providers.has(s.providerId)) throw new Error(`Seat @${s.handle}: unknown provider ${s.providerId}`);
+      }
     }
     const id = randomId();
     const now = Date.now();
     db.transaction(() => {
-      q.insertCouncil.run(id, input.title, input.projectId, null, input.chief, input.defaultTurns, now, now);
+      q.insertCouncil.run(id, input.title, input.projectId, input.environmentId ?? null, input.chief, input.defaultTurns, now, now);
       for (const s of input.seats) {
         q.insertSeat.run(id, s.handle, s.providerId, s.model ?? null, s.reasoningLevel ?? null, s.canEdit ? 1 : 0);
       }
@@ -789,35 +832,16 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function opLaunch(input: z.infer<typeof launchInputSchema>) {
-    // Validate the exact four-seat preset on the caller's host before creating
-    // anything. A launch never silently drops or substitutes a requested seat.
-    const environment = await bb.sdk.environments.get({ environmentId: input.environmentId });
-    if (environment.projectId !== input.projectId) throw new Error("The workspace does not belong to the selected project.");
-    if (environment.status !== "ready") throw new Error("The workspace is not ready yet.");
-    const providers = await bb.sdk.providers.list({ environmentId: input.environmentId });
-    for (const providerId of new Set(DEFAULT_SEATS.map((seat) => seat.providerId))) {
-      if (!providers.some((provider) => provider.id === providerId && provider.available)) {
-        throw new Error(`The four-seat council requires ${providerId}, which is unavailable in this workspace.`);
-      }
-    }
-    const roster: SeatInput[] = [];
-    for (const providerId of new Set(DEFAULT_SEATS.map((seat) => seat.providerId))) {
-      const catalog = await bb.sdk.providers.models({ providerId, environmentId: input.environmentId });
-      for (const seat of DEFAULT_SEATS.filter((seat) => seat.providerId === providerId)) {
-        const model = seat.model || catalog.models.find((model) => model.isDefault)?.model;
-        if (!model || !catalog.models.some((entry) => entry.model === model)) {
-          throw new Error(`Seat @${seat.handle}: ${seat.model || "the default model"} is unavailable from ${providerId}.`);
-        }
-        roster.push({ ...seat, model });
-      }
-    }
-    roster.sort((a, b) => DEFAULT_SEATS.findIndex((s) => s.handle === a.handle) - DEFAULT_SEATS.findIndex((s) => s.handle === b.handle));
+    // Validate the roster on the caller's environment before creating anything.
+    // A launch never silently drops or substitutes a requested seat.
+    const seatInputs: SeatInput[] = input.seats ?? DEFAULT_SEATS.map((seat) => ({ ...seat, model: seat.model || undefined }));
+    const chief = input.chief ?? (input.seats === undefined ? DEFAULT_CHIEF : input.seats[0].handle);
     const turns = input.turns ?? DEFAULT_TURNS;
     const row = await opCreate({
-      projectId: input.projectId, title: input.title ?? input.question.replace(/\s+/g, " ").slice(0, 120),
-      seats: roster, chief: DEFAULT_CHIEF, defaultTurns: turns,
+      projectId: input.projectId, environmentId: input.environmentId,
+      title: input.title ?? input.question.replace(/\s+/g, " ").slice(0, 120),
+      seats: seatInputs, chief, defaultTurns: turns,
     });
-    q.updateCouncilEnvironment.run(input.environmentId, Date.now(), row.id);
     const failures = await opConvene(row.id, input.question, turns);
     return { council: councilRowToSchema(council(row.id)!), failures };
   }
@@ -879,8 +903,12 @@ export default async function plugin(bb: BbPluginApi) {
   async function opAddSeat(councilId: string, seatInput: SeatInput, brief: Brief): Promise<void> {
     const councilRow = council(councilId);
     if (councilRow === undefined) throw new Error(`council ${councilId} not found`);
-    const providers = await providerDirectory();
-    if (!providers.has(seatInput.providerId)) throw new Error(`unknown provider ${seatInput.providerId}`);
+    if (councilRow.environment_id !== null) {
+      [seatInput] = await resolveRoster(councilRow.project_id, councilRow.environment_id, [seatInput]);
+    } else {
+      const providers = await providerDirectory();
+      if (!providers.has(seatInput.providerId)) throw new Error(`unknown provider ${seatInput.providerId}`);
+    }
     q.insertSeat.run(councilId, seatInput.handle, seatInput.providerId, seatInput.model ?? null, seatInput.reasoningLevel ?? null, seatInput.canEdit ? 1 : 0);
     postSystem(councilId, `@${seatInput.handle} joined (${seatInput.providerId}${seatInput.canEdit ? ", may edit files" : ""}).`);
     if (brief !== "none") {
@@ -1098,7 +1126,7 @@ export default async function plugin(bb: BbPluginApi) {
     "commands:",
     "  list                                  list councils",
     "  show <id> [--since N]                 print the transcript",
-    "  create --title T --project ID --seats h=provider[=model][:edit],... [--chief h] [--turns N]",
+    "  create --title T --project ID --seats h=provider[=model][:edit],... [--chief h] [--environment ID] [--turns N]",
     "  convene <id> [--turns N] <question>   start the debate",
     "  say <id> <message>                    post as the moderator (answers need-info)",
     "  resume <id>                           resume a paused debate",
@@ -1186,8 +1214,12 @@ export default async function plugin(bb: BbPluginApi) {
         const seatInputs = parseSeatList(flags.seats);
         if (seatInputs === null) return cliFail(`bad --seats '${flags.seats}'`);
         const chief = flags.chief ?? seatInputs[0].handle;
-        const row = await opCreate({ title, projectId, seats: seatInputs, chief, defaultTurns: clampTurns(flags.turns, 8) });
-        return cliText(`Created council ${row.id} ("${row.title}") with chief @${chief}`);
+        const environmentId = flags.environment;
+        const row = await opCreate({
+          title, projectId, ...(environmentId === undefined ? {} : { environmentId }),
+          seats: seatInputs, chief, defaultTurns: clampTurns(flags.turns, 8),
+        });
+        return cliText(`Created council ${row.id} ("${row.title}") with chief @${chief}${row.environment_id === null ? "" : ` in environment ${row.environment_id}`}`);
       }
       case "convene": {
         const id = positional[0] ?? "";
@@ -1238,7 +1270,7 @@ export default async function plugin(bb: BbPluginApi) {
     commands: [
       { name: "list", summary: "List councils", usage: "bb council list" },
       { name: "show", summary: "Print the transcript", usage: "bb council show <id> [--since N]" },
-      { name: "create", summary: "Create a council", usage: "bb council create --title T --project ID --seats h=provider[=model][:edit],... [--chief h] [--turns N]" },
+      { name: "create", summary: "Create a council", usage: "bb council create --title T --project ID --seats h=provider[=model][:edit],... [--chief h] [--environment ID] [--turns N]" },
       { name: "convene", summary: "Start the debate", usage: "bb council convene <id> [--turns N] <question...>" },
       { name: "say", summary: "Post as the moderator", usage: "bb council say <id> <message...>" },
       { name: "resume", summary: "Resume a paused debate", usage: "bb council resume <id>" },

@@ -1,11 +1,29 @@
 #!/usr/bin/env python3
-"""Launch the preset through BB's validated RPC, without shell interpolation."""
+"""Launch a council through BB's validated RPC, without shell interpolation."""
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+
+HANDLE_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+
+
+def parse_seats(raw):
+    """Parse the CLI's seat syntax: h=provider[=model][:edit],..."""
+    seats = []
+    for entry in raw.split(","):
+        head, _, flag = entry.strip().partition(":")
+        parts = head.split("=")
+        if len(parts) not in (2, 3) or not HANDLE_RE.match(parts[0]) or not parts[1] or flag not in ("", "edit"):
+            raise ValueError(f"bad seat entry '{entry.strip()}'; use h=provider[=model][:edit]")
+        seat = {"handle": parts[0], "providerId": parts[1], "canEdit": flag == "edit"}
+        if len(parts) == 3 and parts[2]:
+            seat["model"] = parts[2]
+        seats.append(seat)
+    return seats
 
 
 def main():
@@ -15,6 +33,8 @@ def main():
     parser.add_argument("--environment", default=os.environ.get("BB_ENVIRONMENT_ID"))
     parser.add_argument("--title")
     parser.add_argument("--turns", type=int, default=8)
+    parser.add_argument("--seats", help="custom roster: h=provider[=model][:edit],... (default: the preset)")
+    parser.add_argument("--chief", help="chief seat handle (default: preset chief, or the first custom seat)")
     args = parser.parse_args()
     if not args.project or not args.environment:
         parser.error("provide --project and --environment, or run inside a BB thread")
@@ -34,6 +54,15 @@ def main():
     }
     if args.title is not None:
         payload["title"] = args.title
+    if args.seats is not None:
+        try:
+            payload["seats"] = parse_seats(args.seats)
+        except ValueError as error:
+            parser.error(str(error))
+        if not 2 <= len(payload["seats"]) <= 8:
+            parser.error("--seats needs 2–8 seats")
+    if args.chief is not None:
+        payload["chief"] = args.chief
     with tempfile.TemporaryDirectory(prefix="bb-council-launch-") as directory:
         input_file = Path(directory) / "input.json"
         input_file.write_text(json.dumps(payload), encoding="utf-8")

@@ -17,6 +17,8 @@ export const seatInputSchema = z.object({
 export const createCouncilInputSchema = z.object({
   title: z.string().trim().min(1, "Enter a title.").max(120, "Keep the title to 120 characters or fewer."),
   projectId: z.string().min(1, "Choose a project."),
+  /** Spawn every seat in this environment; omitted means the project default. */
+  environmentId: z.string().min(1).optional(),
   seats: z.array(seatInputSchema).min(2, "Add at least two seats.").max(8, "Use at most eight seats."),
   chief: handleSchema,
   defaultTurns: turnsSchema.optional(),
@@ -38,7 +40,7 @@ export function describeInputIssues(error: { issues: readonly { path?: readonly 
     const [field, index, seatField] = issue.path ?? [];
     const label = field === "seats" && typeof index === "number"
       ? `Seat ${index + 1}${seatField ? ` ${String(seatField)}` : ""}`
-      : ({ title: "Title", projectId: "Project", seats: "Seats", chief: "Chief", defaultTurns: "Turn budget" }[String(field)] ?? String(field));
+      : ({ title: "Title", projectId: "Project", environmentId: "Environment", seats: "Seats", chief: "Chief", defaultTurns: "Turn budget" }[String(field)] ?? String(field));
     return `${label}: ${issue.message}`;
   }).join("\n");
 }
