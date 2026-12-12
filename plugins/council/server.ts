@@ -444,6 +444,7 @@ interface DebateJob {
 }
 
 interface Awaiting {
+  /** Replies still owed after the next one: a message sent to a busy seat queues a turn behind it. */
   turnsLeft: number;
   deliveredAt: number;
 }
@@ -636,19 +637,41 @@ export default async function plugin(bb: BbPluginApi) {
     ].join("\n");
     q.setSeatSeen.run(currentSeq(councilId), councilId, handle);
     const deliveredAt = Date.now();
-    awaiting.set(pendingKey(councilId, handle), { turnsLeft: 0, deliveredAt });
-    q.awaitingUpsert.run(councilId, handle, 0, deliveredAt);
+    const key = pendingKey(councilId, handle);
+    const prior = awaiting.get(key);
+    const turnsLeft = prior === undefined ? 0 : prior.turnsLeft + 1;
+    awaiting.set(key, { turnsLeft, deliveredAt });
+    q.awaitingUpsert.run(councilId, handle, turnsLeft, deliveredAt);
     try {
       await sendOrSpawn(councilRow, seatRow, text);
     } catch (cause) {
-      awaiting.delete(pendingKey(councilId, handle));
-      q.awaitingDelete.run(councilId, handle);
+      if (prior === undefined) settleReply(councilId, handle);
+      else {
+        awaiting.set(key, prior);
+        q.awaitingUpsert.run(councilId, handle, prior.turnsLeft, prior.deliveredAt);
+      }
       const message = errorMessage(cause);
       bb.log.warn(`deliver to @${handle} in ${councilId} failed: ${message}`);
       postSystem(councilId, `Could not reach @${handle}: ${message}`);
       return message;
     }
     return null;
+  }
+
+  /** Consume one expected reply from a seat. False when none was expected. */
+  function settleReply(councilId: string, handle: string): boolean {
+    const key = pendingKey(councilId, handle);
+    const expectation = awaiting.get(key);
+    if (expectation === undefined) return false;
+    if (expectation.turnsLeft > 0) {
+      const next = { ...expectation, turnsLeft: expectation.turnsLeft - 1 };
+      awaiting.set(key, next);
+      q.awaitingUpsert.run(councilId, handle, next.turnsLeft, next.deliveredAt);
+    } else {
+      awaiting.delete(key);
+      q.awaitingDelete.run(councilId, handle);
+    }
+    return true;
   }
 
   // -- Debate scheduler ------------------------------------------------------
@@ -922,12 +945,8 @@ export default async function plugin(bb: BbPluginApi) {
     const seatRow = q.seatByThread.get(thread.id) as SeatRow | undefined;
     if (seatRow === undefined) return;
     const councilId = seatRow.council_id;
-    const key = pendingKey(councilId, seatRow.handle);
-    const expectation = awaiting.get(key);
     q.setSeatStatus.run(councilId, seatRow.handle, null);
-    if (expectation === undefined) return;
-    awaiting.delete(key);
-    q.awaitingDelete.run(councilId, seatRow.handle);
+    if (!settleReply(councilId, seatRow.handle)) return;
     let text = lastAssistantText ?? "";
     if (text === "") {
       try {
@@ -960,10 +979,7 @@ export default async function plugin(bb: BbPluginApi) {
     const seatRow = q.seatByThread.get(thread.id) as SeatRow | undefined;
     if (seatRow === undefined) return;
     const councilId = seatRow.council_id;
-    const key = pendingKey(councilId, seatRow.handle);
-    if (!awaiting.has(key)) return;
-    awaiting.delete(key);
-    q.awaitingDelete.run(councilId, seatRow.handle);
+    if (!settleReply(councilId, seatRow.handle)) return;
     postSystem(councilId, `@${seatRow.handle} failed: ${error ?? "unknown error"}`);
     if (jobs.has(councilId)) void stepDebate(councilId);
   });
