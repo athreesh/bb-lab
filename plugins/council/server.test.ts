@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
@@ -214,5 +214,25 @@ describe("chosen environment and custom seats", () => {
     expect(await rpc.callRpc("councils_get", { councilId: created.council.id })).toMatchObject({
       seats: [{ handle: "fable" }, { handle: "sol" }, { handle: "y", model: "codex-default" }],
     });
+  });
+});
+
+describe("verdict delivery", () => {
+  it("records the chief's verdict when the synthesis request reaches a chief that is still answering", async () => {
+    const { rpc, sdk } = await setupLaunch();
+    sdk.stub("threads.send", async () => ({}));
+    const { council } = await rpc.callRpc("councils_launch", { ...launchInput, turns: 2 }) as { council: { id: string } };
+    const idle = (id: string, text: string) =>
+      rpc.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id }), lastAssistantText: text });
+    const disagree = "Not yet.\nSTANCE: disagree\nOPEN:\n- point";
+    await idle("seat-2", disagree); // codex opens; turn 1 goes back to codex
+    await idle("seat-2", disagree); // turn 2 goes to the chief, which has not answered its opening yet
+    await idle("seat-3", disagree); // budget spent: the synthesis request queues behind two chief turns
+    await idle("seat-1", "Opening position.\nSTANCE: disagree");
+    await idle("seat-1", "Debate reply.\nSTANCE: agree");
+    await idle("seat-1", "FINAL VERDICT: choose A.");
+    const detail = await rpc.callRpc("councils_get", { councilId: council.id }) as { messages: { author: string; text: string }[] };
+    const chief = detail.messages.filter((m) => m.author === "glm").map((m) => m.text);
+    expect(chief).toEqual(["Opening position.", "Debate reply.", "FINAL VERDICT: choose A."]);
   });
 });

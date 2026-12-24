@@ -18,6 +18,14 @@
     {
       "name": "review-desk",
       "source": "./plugins/review-desk"
+    },
+    {
+      "name": "agent-badge",
+      "source": "./plugins/agent-badge"
+    },
+    {
+      "name": "escalation-bridge",
+      "source": "./plugins/escalation-bridge"
     }
   ]
 }
