@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# bb IDE: start the local bb server (npx bb-app) if needed, then open the UI.
+# Works from the app launcher and from a terminal. Named bb-ide so it never
+# shadows the bb CLI: agents run `bb ...` constantly, and the old name opened a window each time.
+#
+# One window only: a second click while bb starts does nothing, and a click
+# while a bb window exists focuses that window instead of opening another.
+
+url="http://localhost:38886"
+log="$HOME/.bb/bb.log"
+class="chrome-localhost__-Default"   # Hyprland class of the bb --app window
+
+mkdir -p "$HOME/.bb"
+
+# Only one launcher at a time. A second click while the first still waits
+# for the server exits here instead of opening a second window.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/bb-ide.lock"
+flock -n 9 || exit 0
+
+reachable() { curl -sf -o /dev/null --max-time 2 "$url"; }
+
+focus_existing() {
+  command -v hyprctl >/dev/null && command -v jq >/dev/null || return 1
+  local addr
+  addr=$(hyprctl clients -j 2>/dev/null | jq -r --arg c "$class" '[.[] | select(.class == $c)][0].address // empty')
+  [ -n "$addr" ] || return 1
+  # Hyprland 0.57 takes Lua dispatches; the old "focuswindow class:" form fails.
+  [ "$(hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })")" = "ok" ]
+}
+
+if reachable && focus_existing; then
+  exit 0
+fi
+
+if ! reachable; then
+  [ -t 1 ] && echo "Starting the bb server (first launch downloads ~200 MB; logging to $log)"
+  omarchy-notification-send -g "bb" "Starting bb…" "The window opens when the server is ready." 2>/dev/null || true
+  # Detach so the server outlives this script; --yes skips the npx install
+  # prompt, --allow-scripts lets bb build its native add-ons (npm >= 12).
+  # Close fd 9 so the server does not hold the launcher lock.
+  setsid --fork sh -c "exec npx --yes --allow-scripts=better-sqlite3,node-pty,@parcel/watcher bb-app@0.52.0 >>\"$log\" 2>&1" < /dev/null 9>&- &
+  # Give the server up to ~2 minutes to answer (cold npx cache can be slow).
+  for _ in $(seq 1 240); do
+    reachable && break
+    sleep 0.5
+  done
+fi
+
+if reachable; then
+  focus_existing && exit 0
+  exec 9>&-
+  exec omarchy-launch-webapp "$url"
+fi
+
+echo "bb server didn't start (check $log)" >&2
+omarchy-notification-send -u critical -g "bb" "bb server didn't start — see ~/.bb/bb.log"
+exit 1

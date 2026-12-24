@@ -1,0 +1,2460 @@
+#!/usr/bin/env python3
+"""org: the company org chart for bb threads.
+
+Each bb thread is an agent. Three roles come from the thread tree and change
+as the tree changes:
+
+  employee   has no child threads
+  manager    has child threads
+  director   has child threads that have their own child threads
+
+E-staff is different. Only the CEO grants it, with a written justification.
+The roster file records those grants. The "E-staff" sidebar section in bb
+mirrors them.
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+DATA_DIR = Path(os.environ.get("BB_DATA_DIR", Path.home() / ".bb"))
+ROSTER = DATA_DIR / "org" / "roster.json"
+PROFILES = DATA_DIR / "org" / "profiles.json"
+CONFIG = DATA_DIR / "org" / "config.json"
+PERSONNEL = DATA_DIR / "org" / "personnel"
+# Optional trace recorder. It keeps traces for agents outside bb and for bb
+# threads that were deleted. Point ORG_TRACES_DB at a SQLite file to use one.
+ALUMNI = DATA_DIR / "org" / "alumni.jsonl"
+ARCHIVE = DATA_DIR / "org" / "archive"
+REVIEW_STATE = DATA_DIR / "org" / "review-state.json"
+TRACES_DB = Path(os.environ.get("ORG_TRACES_DB", Path.home() / ".local" / "state" / "bb-org" / "traces.db"))
+# models.json is the CEO's config: which model each role runs on. The org command
+# reads it and never writes it. model-state.json is the org command's own record
+# of what it set on each thread, and of the threads it must leave alone.
+MODELS = DATA_DIR / "org" / "models.json"
+MODEL_STATE = DATA_DIR / "org" / "model-state.json"
+MODEL_LOCK = DATA_DIR / "org" / ".model.lock"
+# Threads marked for a kind of work that has its own model rule (models.json "work").
+WORK = DATA_DIR / "org" / "work.json"
+# A new thread with no mark is left alone this long, so its starter can mark it first (spawn, then `org work set`).
+NEW_THREAD_GRACE_S = 60
+# A profile is what the badge shows: who the agent is and what it does.
+PROFILE_LIMITS = {"name": 32, "does": 140, "now": 140}
+ROLES = {"estaff": "E-staff", "director": "Director", "manager": "Manager", "employee": "Employee"}
+RANK = {"estaff": 0, "director": 1, "manager": 2, "employee": 3}
+SECTION_NAME = "E-staff"
+# A thread reaches the "e-staff point" when its organization is this deep or
+# this large. It then shows as a candidate. The CEO still decides.
+CANDIDATE_DEPTH = 3
+CANDIDATE_REPORTS = 10
+
+
+def die(msg):
+    print(f"org: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def bb(*args, check=True):
+    cmd = [os.environ.get("BB_CLI") or "bb", *args, "--json"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        die("the bb command is not on PATH")
+    try:
+        data = json.loads(out.stdout) if out.stdout.strip() else None
+    except json.JSONDecodeError:
+        data = None
+    failed = out.returncode != 0 or (isinstance(data, dict) and data.get("ok") is False)
+    if failed:
+        if not check:
+            return None
+        detail = ""
+        if isinstance(data, dict) and data.get("error"):
+            detail = data["error"].get("message", "")
+        die(f"`bb {' '.join(args)}` failed. {detail or out.stderr.strip()}")
+    return data
+
+
+def load():
+    """Return the e-staff grants: {thread_id: {why, since, title}}."""
+    if not ROSTER.exists():
+        return {}
+    try:
+        data = json.loads(ROSTER.read_text())
+    except json.JSONDecodeError as err:
+        die(f"{ROSTER} is not valid JSON ({err})")
+    entries = data.get("threads", {})
+    return {tid: e for tid, e in entries.items() if e.get("role") == "estaff"}
+
+
+def save(grants):
+    ROSTER.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=ROSTER.parent, prefix=".roster-")
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"threads": grants}, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, ROSTER)
+
+
+def threads():
+    return bb("thread", "list", "--limit", "1000") or []
+
+
+class Tree:
+    """The reporting tree of the active threads."""
+
+    def __init__(self, all_threads):
+        self.by_id = {t["id"]: t for t in all_threads}
+        self.children = {}
+        for t in all_threads:
+            parent = t.get("parentThreadId")
+            if parent in self.by_id:
+                self.children.setdefault(parent, []).append(t["id"])
+        self._depth = {}
+
+    def depth(self, tid, seen=()):
+        """Levels of reports below a thread. 0 means it has no child threads."""
+        if tid in self._depth:
+            return self._depth[tid]
+        if tid in seen:
+            return 0
+        kids = self.children.get(tid, [])
+        value = 1 + max(self.depth(k, seen + (tid,)) for k in kids) if kids else 0
+        self._depth[tid] = value
+        return value
+
+    def reports(self, tid):
+        """How many threads are under a thread, at every level."""
+        total, stack, seen = 0, list(self.children.get(tid, [])), {tid}
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            total += 1
+            stack.extend(self.children.get(cur, []))
+        return total
+
+    def earned(self, tid):
+        """The role the tree gives a thread."""
+        d = self.depth(tid)
+        return "director" if d >= 2 else "manager" if d == 1 else "employee"
+
+    def candidate(self, tid):
+        return self.depth(tid) >= CANDIDATE_DEPTH or self.reports(tid) >= CANDIDATE_REPORTS
+
+
+def resolve(ref, all_threads):
+    """Find one thread by ID, or by a part of its title."""
+    for t in all_threads:
+        if t["id"] == ref:
+            return t
+    needle = ref.lower()
+    hits = [t for t in all_threads if needle in (t.get("title") or "").lower()]
+    exact = [t for t in hits if (t.get("title") or "").lower() == needle]
+    if len(exact) == 1:
+        return exact[0]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        die(f"no thread matches '{ref}'. Run `org list` to see thread IDs.")
+    lines = "\n".join(f"  {t['id']}  {t.get('title') or '(untitled)'}" for t in hits)
+    die(f"'{ref}' matches {len(hits)} threads. Use a thread ID:\n{lines}")
+
+
+def section_id(create):
+    sections = bb("thread", "section", "list", check=False) or []
+    for s in sections:
+        if s.get("name") == SECTION_NAME:
+            return s.get("id")
+    if not create:
+        return None
+    made = bb("thread", "section", "create", SECTION_NAME, check=False)
+    if isinstance(made, dict) and made.get("id"):
+        return made["id"]
+    for s in bb("thread", "section", "list", check=False) or []:
+        if s.get("name") == SECTION_NAME:
+            return s.get("id")
+    return None
+
+
+def mirror(thread, estaff):
+    """Keep the bb sidebar in step with the roster. Returns a note or None."""
+    if estaff:
+        sid = section_id(create=True)
+        if not sid:
+            return "could not create the E-staff sidebar section"
+        if bb("thread", "update", thread["id"], "--section", sid, check=False) is None:
+            return "could not move the thread into the E-staff sidebar section"
+        return None
+    sid = section_id(create=False)
+    if sid and thread.get("sectionId") == sid:
+        if bb("thread", "update", thread["id"], "--clear-section", check=False) is None:
+            return "could not remove the thread from the E-staff sidebar section"
+    return None
+
+
+def cmd_promote(args):
+    why = " ".join((args.why or "").split())
+    if len(why) < 10:
+        die('e-staff needs a justification. Use: org promote <thread> --why "<why this is one of the most important initiatives>"')
+    all_threads = threads()
+    thread = resolve(args.thread, all_threads)
+    tree = Tree(all_threads)
+    grants = load()
+    name = thread.get("title") or "(untitled)"
+    before = "estaff" if thread["id"] in grants else tree.earned(thread["id"])
+    grants[thread["id"]] = {
+        "role": "estaff",
+        "why": why,
+        "title": thread.get("title"),
+        "since": grants.get(thread["id"], {}).get("since") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    save(grants)
+    if before == "estaff":
+        print(f"{thread['id']}  {name}  is already E-staff. Justification updated.")
+    else:
+        print(f"{thread['id']}  {name}  {ROLES[before]} -> E-staff")
+    note = mirror(thread, True)
+    if note:
+        print(f"org: warning: roster is updated, but {note}.", file=sys.stderr)
+    if args.tell and before != "estaff":
+        msg = (f"The CEO promoted you to e-staff. The justification: {why} You now report directly to the CEO and you own your area end to end. "
+               "Read the e-staff standards in ~/.bb/standards.md. No reply is needed.")
+        if bb("thread", "tell", thread["id"], msg, check=False) is None:
+            print("org: warning: could not send the notice to the thread.", file=sys.stderr)
+        else:
+            print("Notice sent to the thread.")
+
+
+def cmd_demote(args):
+    all_threads = threads()
+    thread = resolve(args.thread, all_threads)
+    tree = Tree(all_threads)
+    grants = load()
+    name = thread.get("title") or "(untitled)"
+    earned = tree.earned(thread["id"])
+    if thread["id"] not in grants:
+        print(f"{thread['id']}  {name}  is not e-staff. Its role is {ROLES[earned]}, which comes from its thread tree.")
+        return
+    del grants[thread["id"]]
+    save(grants)
+    print(f"{thread['id']}  {name}  E-staff -> {ROLES[earned]}")
+    note = mirror(thread, False)
+    if note:
+        print(f"org: warning: roster is updated, but {note}.", file=sys.stderr)
+    if args.tell:
+        msg = (f"The CEO removed your e-staff role. Your role is now {ROLES[earned]}, from your thread tree. "
+               "Read the standards in ~/.bb/standards.md. No reply is needed.")
+        if bb("thread", "tell", thread["id"], msg, check=False) is None:
+            print("org: warning: could not send the notice to the thread.", file=sys.stderr)
+        else:
+            print("Notice sent to the thread.")
+
+
+def hiring_freeze():
+    """The hiring freeze the CEO set, or None."""
+    try:
+        freeze = json.loads(CONFIG.read_text()).get("hiringFreeze")
+    except (OSError, json.JSONDecodeError):
+        return None
+    return freeze if isinstance(freeze, dict) and freeze.get("on") else None
+
+
+def cmd_freeze(args):
+    """The CEO's hiring freeze: on, off or status. Only the CEO turns it on or off."""
+    try:
+        cfg = json.loads(CONFIG.read_text())
+    except (OSError, json.JSONDecodeError):
+        cfg = {}
+    freeze = cfg.get("hiringFreeze") or {}
+    if args.action in (None, "status"):
+        if freeze.get("on"):
+            print(f"Hiring is FROZEN since {freeze.get('at')}. Reason: {freeze.get('why') or '-'}")
+        else:
+            print("Hiring is open.")
+        return
+    why = " ".join((args.why or "").split())
+    if args.action == "on":
+        cfg["hiringFreeze"] = {"on": True, "at": now_stamp(), "why": why or "The CEO froze hiring."}
+        print("Hiring is now frozen. `org hire` and the Hire button refuse until `org freeze off`.")
+    else:
+        cfg["hiringFreeze"] = {"on": False, "at": now_stamp(), "why": why or "The CEO lifted the freeze."}
+        print("Hiring is open again.")
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    os.replace(tmp, CONFIG)
+
+
+def cmd_hire(args):
+    task = " ".join(args.task).strip()
+    if not task:
+        die('give the new employee a task. Use: org hire <manager> "<task>"')
+    freeze = hiring_freeze()
+    if freeze and not args.override:
+        die(f"hiring is frozen by the CEO since {freeze.get('at')} ({freeze.get('why') or 'no reason recorded'}). "
+            "Give the work to an existing agent. Only the CEO lifts the freeze (`org freeze off`) "
+            "or approves one hire (`org hire ... --override \"<the CEO's words>\"`).")
+    if freeze and args.override:
+        PERSONNEL.mkdir(parents=True, exist_ok=True)
+        with (CONFIG.parent / "freeze-overrides.log").open("a") as fh:
+            fh.write(json.dumps({"at": now_stamp(), "by": os.environ.get("BB_THREAD_ID") or "terminal",
+                                 "manager": args.manager, "why": args.override}) + "\n")
+    # AMANALAP: as much as needed, as little as possible.
+    # A hire needs a reason why no existing agent can do the work. Without one,
+    # show who is idle and refuse.
+    why = " ".join((args.why or "").split())
+    if len(why) < 20:
+        all_now = threads()
+        profiles_now = load_profiles()
+        idle = [t for t in all_now if t.get("status") == "idle"]
+        lines = "\n".join(
+            f"  {t['id']}  {profiles_now.get(t['id'], {}).get('name') or t.get('title') or '(untitled)'}"
+            f" — {profiles_now.get(t['id'], {}).get('does') or 'no description'}"[:150]
+            for t in idle[:8])
+        die("a hire needs a reason. The CEO's rule: as much as needed, as little as possible.\n"
+            f"{len(idle)} agents are idle right now. Give the work to one of them if its job fits:\n{lines}\n"
+            "If none can do it, hire with: org hire <manager> \"<task>\" --why \"<why no existing agent can do this>\"\n"
+            "The Chief Agent Officer reviews every hire and reports hires that were not needed to the CEO.")
+    with (CONFIG.parent / "hires.log").open("a") as fh:
+        fh.write(json.dumps({"at": now_stamp(), "by": os.environ.get("BB_THREAD_ID") or "terminal",
+                             "manager": args.manager, "why": why, "task": task[:300]}) + "\n")
+    manager = resolve(args.manager, threads())
+    cmd = ["thread", "spawn", "--parent-thread", manager["id"], "--project", manager["projectId"], "--prompt", task]
+    if args.title:
+        cmd += ["--title", args.title]
+    # A model named here is an explicit choice: the thread keeps it. With no
+    # model, the new employee starts on the model the config gives its role.
+    cfg = load_models()
+    provider, model, reasoning = args.provider, args.model, None
+    # Work with its own model rule must be named at hire. The text
+    # match below never marks a thread; it only refuses to guess.
+    work = args.work
+    if work is None:
+        marked = load_work().get(manager["id"], {}).get("work")
+        hints = work_hints(cfg, task, args.title)
+        if marked in cfg["work"]:
+            hints = [marked] + [h for h in hints if h != marked]
+        if hints:
+            kind = hints[0]
+            why = "its manager does that work" if kind == marked else "the task mentions it"
+            if model and rule_allows(cfg["work"][kind], provider, model):
+                # The hire already names the rule's model (the handbook's form): that is the choice.
+                work = kind
+                print(f"Marking the hire {work_label(cfg, kind)} work ({why}, and it names {model}).")
+            else:
+                die(f"this may be {work_label(cfg, kind)} work ({why}). Say which: add --work {kind}, or --work none if it is not.")
+    if work and work != "none":
+        rule = cfg["work"].get(work)
+        if not rule:
+            die(f"no work rule '{work}' in {MODELS}. Kinds: {', '.join(cfg['work']) or '(none)'}, or none.")
+        if model and not rule_allows(rule, provider, model):
+            die(f"{work_label(cfg, work)} work runs only on {rule_text(rule)}. Leave out --model, or name that model.")
+        options = [o for o in rule["only"] if (not provider or o["provider"] == provider) and (not model or o["model"] == model)]
+        if not options:
+            die(f"{work_label(cfg, work)} work runs only on {rule_text(rule)}, not on {provider}.")
+        provider, model, reasoning = options[0]["provider"], options[0]["model"], options[0].get("reasoning")
+    if not model and cfg["auto"]:
+        options = [o for o in cfg["roles"].get("employee", []) if not provider or o["provider"] == provider]
+        if options:
+            provider, model, reasoning = options[0]["provider"], options[0]["model"], options[0].get("reasoning")
+    if model:
+        cmd += ["--model", model]
+    if provider:
+        cmd += ["--provider", provider]
+    if reasoning:
+        cmd += ["--reasoning-level", reasoning]
+    hired = bb(*cmd)
+    hired_id = hired.get("id") if isinstance(hired, dict) else None
+    print(f"Hired {hired_id or '(new thread)'} under {manager['id']}  {manager.get('title') or '(untitled)'}"
+          + (f"  on {model}" if model else ""))
+    if hired_id and work:
+        with model_lock():
+            marks = load_work()
+            marks[hired_id] = {"work": work, "by": "hire", "manager": manager["id"], "at": now_stamp()}
+            save_work(marks)
+        if work != "none":
+            print(f"{hired_id} is marked {work_label(cfg, work)} work. It runs only on {rule_text(cfg['work'][work])}.")
+            if apply_work_badge(cfg, work, hired_id):
+                print(f"{hired_id} has the badge {cfg['work'][work]['badge'].get('name')}.")
+    if hired_id and args.model and work in (None, "none"):
+        with model_lock():
+            state = load_model_state()
+            state[hired_id] = {"pin": {"by": "hire", "model": args.model, "at": now_stamp()}}
+            save_model_state(state)
+        print(f"{hired_id} keeps {args.model}: it was named at hire. `org model unpin {hired_id}` gives it back to the config.")
+    # The manager's role may have changed with this hire. Work rules apply even when auto is off.
+    sync_models(roles=cfg["auto"])
+
+
+def now_stamp():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_models():
+    """The CEO's config: {"auto": bool, "roles": {role: [{provider, model, reasoning?}]}}.
+
+    Each role lists the models it may run on, at most a few. A thread cannot
+    change provider, so it takes the first entry for its own provider. The
+    first entry of all is what a new hire starts on.
+    """
+    if not MODELS.exists():
+        return {"auto": False, "roles": {}}
+    try:
+        data = json.loads(MODELS.read_text())
+    except json.JSONDecodeError as err:
+        die(f"{MODELS} is not valid JSON ({err})")
+    roles = data.get("roles", {})
+    for role, options in roles.items():
+        if role not in ROLES:
+            die(f"{MODELS}: '{role}' is not a role. The roles are {', '.join(ROLES)}.")
+        if not isinstance(options, list) or not all(isinstance(o, dict) and o.get("provider") and o.get("model") for o in options):
+            die(f'{MODELS}: "{role}" must be a list of {{"provider": "...", "model": "..."}} entries.')
+    work = data.get("work", {})
+    for kind, rule in work.items():
+        only = rule.get("only") if isinstance(rule, dict) else None
+        if kind == "none" or not isinstance(only, list) or not only or not all(isinstance(o, dict) and o.get("provider") and o.get("model") for o in only):
+            die(f'{MODELS}: work "{kind}" needs "only": a list of {{"provider": "...", "model": "..."}} entries.')
+    return {"auto": bool(data.get("auto")), "roles": roles, "work": work}
+
+
+def load_work():
+    """Explicit marks: {thread: {"work": kind or "none", "by", "at", "why"}}."""
+    try:
+        return json.loads(WORK.read_text()).get("threads", {})
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_work(marks):
+    fd, tmp = tempfile.mkstemp(dir=WORK.parent, prefix=".work-")
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"threads": marks}, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, WORK)
+
+
+def work_label(cfg, kind):
+    return (cfg["work"].get(kind) or {}).get("label") or kind
+
+
+def rule_text(rule):
+    return " or ".join(f"{o['model']} [{o['provider']}]" for o in rule["only"])
+
+
+def rule_allows(rule, provider, model):
+    return any((not provider or o["provider"] == provider) and o["model"] == model for o in rule["only"])
+
+
+def apply_work_badge(cfg, kind, tid):
+    """Give a thread the fixed badge its work rule names, as the Chief Agent Officer. No onboarding is needed then."""
+    badge = (cfg["work"].get(kind) or {}).get("badge")
+    if not badge:
+        return False
+    import contextlib, io
+    with contextlib.redirect_stdout(io.StringIO()):
+        cmd_profile(argparse.Namespace(thread=tid, name=badge.get("name"), does=badge.get("does"), now=None,
+                                       unpin=None, by="cao", json=False))
+    return True
+
+
+def work_hints(cfg, *texts):
+    """Kinds of work whose name appears in these texts. Only used to demand an explicit mark."""
+    found = []
+    for kind, rule in cfg["work"].items():
+        if rule.get("hint") is False:
+            continue  # A common word: the name in a task proves nothing. Mark such threads explicitly.
+        words = {kind, rule.get("label") or kind}
+        if any(re.search(rf"\b{re.escape(w)}\b", t or "", re.I) for w in words for t in texts):
+            found.append(kind)
+    return found
+
+
+def load_model_state():
+    try:
+        return json.loads(MODEL_STATE.read_text()).get("threads", {})
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_model_state(state):
+    fd, tmp = tempfile.mkstemp(dir=MODEL_STATE.parent, prefix=".model-state-")
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"threads": state}, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, MODEL_STATE)
+
+
+class model_lock:
+    """One sync at a time: the bb plugin and a terminal can both run it."""
+
+    def __enter__(self):
+        MODEL_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        self.fh = open(MODEL_LOCK, "w")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        self.fh.close()
+
+
+def running_model(tid):
+    """The model a thread uses for its next turn, or None when bb cannot say."""
+    shown = bb("thread", "show", tid, check=False)
+    options = (shown or {}).get("executionOptions") or {}
+    return options.get("model")
+
+
+def sync_models(dry_run=False, roles=True):
+    """Put every thread on a model its role allows. Returns one row per thread.
+
+    A work rule (models.json "work", for a thread marked with `org work set`)
+    comes first and beats pins and manual changes. Otherwise a thread is left
+    alone when it is pinned, or when someone changed its model by hand since
+    the last sync: that change becomes a pin. With roles=False only the work
+    rules are applied (automatic sync is off).
+    """
+    cfg = load_models()
+    marks = load_work()
+    now_ms = datetime.now(timezone.utc).timestamp() * 1000
+    with model_lock():
+        state = load_model_state()
+        everything = bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []
+        # Hidden threads follow only the work rules: a hidden marked thread must not escape.
+        everything = [t for t in everything if t.get("visibility") != "hidden" or marks.get(t["id"], {}).get("work") in cfg["work"]]
+        live = [t for t in everything if not t.get("archivedAt")]
+        # Roles come from the visible tree only, as before.
+        tree, grants = Tree([t for t in live if t.get("visibility") != "hidden"]), load()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            models = dict(zip((t["id"] for t in live), pool.map(running_model, (t["id"] for t in live))))
+        rows, changed = [], False
+        for t in live:
+            tid, provider, cur = t["id"], t.get("providerId"), models[t["id"]]
+            role = "estaff" if tid in grants else tree.earned(tid)
+            entry = state.get(tid, {})
+            row = {"id": tid, "title": t.get("title") or "(untitled)", "role": role, "provider": provider, "model": cur}
+            rows.append(row)
+            kind = marks.get(tid, {}).get("work")
+            row["work"] = kind
+            if not kind and tid not in state and now_ms - (t.get("createdAt") or 0) < NEW_THREAD_GRACE_S * 1000:
+                row["status"] = "new: checked on the next sync"
+                continue
+            rule = cfg["work"].get(kind) if kind else None
+            if kind and kind != "none" and not rule:
+                row["status"] = f"marked {kind}, but {MODELS.name} has no rule for it"
+                row["violation"] = True
+                continue
+            if rule:
+                label = work_label(cfg, kind)
+                fit = [o for o in rule["only"] if o["provider"] == provider]
+                if cur is None:
+                    row["status"] = f"{label}: bb did not report a model"
+                elif any(o["model"] == cur for o in fit):
+                    row["status"] = f"ok ({label} rule)"
+                    pin = entry.get("pin") or {}
+                    if not dry_run and (pin.get("by") != f"work:{kind}" or pin.get("model") != cur):
+                        # Pinned, so the thread keeps this model even if the mark is removed.
+                        state[tid] = {"pin": {"by": f"work:{kind}", "model": cur, "at": now_stamp()}}
+                        changed = True
+                elif not fit:
+                    want = rule["only"][0]
+                    row["status"] = (f"VIOLATION: {label} work runs only on {rule_text(rule)}, and {provider} cannot. "
+                                     f"Move it: org handoff {tid} --provider {want['provider']} --model {want['model']}")
+                    row["violation"] = True
+                else:
+                    want = fit[0]
+                    row["status"] = f"{label} rule: {cur} -> {want['model']}"
+                    row["violation"] = True
+                    if dry_run:
+                        continue
+                    cmd = ["thread", "update", tid, "--model", want["model"]]
+                    if want.get("reasoning"):
+                        cmd += ["--reasoning-level", want["reasoning"]]
+                    if bb(*cmd, check=False) is None:
+                        row["status"] = f"VIOLATION: FAILED to set {want['model']} for {label} work"
+                        continue
+                    row["violation"] = False
+                    row["model"] = running_model(tid) or want["model"]
+                    state[tid] = {"pin": {"by": f"work:{kind}", "model": row["model"], "at": now_stamp()}}
+                    changed = True
+                continue
+            if not roles:
+                row["status"] = "auto sync is off"
+                continue
+            hints = work_hints(cfg, t.get("title")) if not kind else []
+            if hints:
+                row["hint"] = hints[0]
+            allowed = [o for o in cfg["roles"].get(role, []) if o["provider"] == provider]
+            applied = entry.get("applied")
+            if entry.get("pin"):
+                row["status"] = f"pinned ({entry['pin'].get('by')})"
+            elif cur is None:
+                row["status"] = "bb did not report a model"
+            elif any(o["model"] == cur for o in allowed):
+                row["status"] = "ok"
+                if applied != cur and not dry_run:
+                    state[tid] = {"applied": cur, "role": role, "at": now_stamp()}
+                    changed = True
+            elif applied and cur != applied:
+                # Not what we set, and not a model the role allows: a manual choice.
+                row["status"] = "pinned (manual)"
+                if not dry_run:
+                    state[tid] = {"pin": {"by": "manual", "model": cur, "at": now_stamp()}}
+                    changed = True
+            elif not allowed:
+                row["status"] = f"no {ROLES[role]} model on {provider}" if cfg["roles"].get(role) else "no rule for this role"
+            else:
+                want = allowed[0]
+                row["status"] = f"{cur} -> {want['model']}"
+                if dry_run:
+                    continue
+                cmd = ["thread", "update", tid, "--model", want["model"]]
+                if want.get("reasoning"):
+                    cmd += ["--reasoning-level", want["reasoning"]]
+                if bb(*cmd, check=False) is None:
+                    row["status"] = f"FAILED to set {want['model']}"
+                    continue
+                # Record the name bb reports, so an alias does not look like a manual change later.
+                row["model"] = running_model(tid) or want["model"]
+                state[tid] = {"applied": row["model"], "role": role, "at": now_stamp()}
+                changed = True
+        known = {t["id"] for t in everything}
+        for tid in [tid for tid in state if tid not in known]:
+            if not dry_run:
+                del state[tid]  # The thread is deleted.
+                changed = True
+        if changed:
+            save_model_state(state)
+    return rows
+
+
+def print_model_rows(rows):
+    rows = sorted(rows, key=lambda r: (RANK[r["role"]], r["title"].lower()))
+    def work(r):
+        if r.get("work") and r["work"] != "none":
+            return r["work"]
+        return f"{r['hint']}?" if r.get("hint") else "-"
+    table = [(ROLES[r["role"]], r["id"], work(r), r["provider"] or "-", r["model"] or "-", r["status"], r["title"][:40]) for r in rows]
+    head = ("ROLE", "THREAD", "WORK", "PROVIDER", "MODEL", "STATUS", "TITLE")
+    widths = [max(len(h), *(len(row[i]) for row in table)) for i, h in enumerate(head)] if table else [len(h) for h in head]
+    widths[-1] = 0
+    print("  ".join(h.ljust(w) for h, w in zip(head, widths)).rstrip())
+    for row in table:
+        print("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip())
+
+
+def cmd_model(args):
+    cfg = load_models()
+    action = args.action or "show"
+    if action == "show":
+        if not MODELS.exists():
+            die(f"there is no config yet. Create {MODELS}.")
+        print(f"{MODELS}  (automatic sync is {'ON' if cfg['auto'] else 'OFF'})")
+        for role in ROLES:
+            options = cfg["roles"].get(role, [])
+            text = "  or  ".join(f"{o['model']} [{o['provider']}]" + (f" @{o['reasoning']}" if o.get("reasoning") else "") for o in options)
+            print(f"  {ROLES[role]:<9} {text or '(no rule: threads keep their model)'}")
+        if cfg["work"]:
+            print("Work rules (they beat the role rules, pins and manual changes, even with sync off):")
+            for kind, rule in cfg["work"].items():
+                print(f"  {work_label(cfg, kind):<9} only {rule_text(rule)}")
+                if rule.get("rule"):
+                    print(f"            {rule['rule']}")
+        print()
+        rows = sync_models(dry_run=True, roles=cfg["auto"])
+        print_model_rows(rows)
+        print("\nSTATUS shows what the next sync does. Nothing changed now.")
+        print("WORK comes from `org work set <thread> <kind>`. A '?' means the title names the work but the thread is not marked.")
+        bad = [r for r in rows if r.get("violation")]
+        if bad:
+            print(f"\n!! {len(bad)} thread(s) break a work rule:")
+            for r in bad:
+                print(f"   {r['id']}  {r['title'][:40]}  {r['status']}")
+        unsure = [r for r in rows if r.get("hint")]
+        if unsure:
+            print(f"\n{len(unsure)} thread(s) not marked, but the title names a work rule. Mark each: org work set <thread> <kind|none>")
+        return
+    if action == "sync":
+        roles = cfg["auto"] or args.force or args.dry_run
+        if not roles and not cfg["work"]:
+            if not args.quiet:
+                print(f'Automatic sync is off ("auto": false in {MODELS}). Use --force to sync once.')
+            return
+        if not roles and not args.quiet:
+            print(f'Automatic sync is off ("auto": false in {MODELS}). Only the work rules apply. Use --force to sync roles once.')
+        rows = sync_models(dry_run=args.dry_run, roles=roles)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        elif not args.quiet:
+            print_model_rows(rows)
+        return
+    # pin and unpin name one thread.
+    thread = resolve(args.thread, bb("thread", "list", "--limit", "1000", "--include-hidden") or [])
+    tid = thread["id"]
+    kind = load_work().get(tid, {}).get("work")
+    rule = cfg["work"].get(kind) if kind else None
+    if action == "pin":
+        target = args.model or running_model(tid)
+        if rule and not rule_allows(rule, thread.get("providerId"), target):
+            die(f"{tid} does {work_label(cfg, kind)} work. It runs only on {rule_text(rule)}, not {target}.")
+        if args.model:
+            cmd = ["thread", "update", tid, "--model", args.model]
+            if args.reasoning:
+                cmd += ["--reasoning-level", args.reasoning]
+            bb(*cmd)
+        model = running_model(tid)
+        with model_lock():
+            state = load_model_state()
+            state[tid] = {"pin": {"by": "ceo", "model": model, "at": now_stamp()}}
+            save_model_state(state)
+        print(f"{tid}  {thread.get('title') or '(untitled)'}  stays on {model} until `org model unpin {tid}`.")
+        return
+    if rule:
+        die(f"{tid} does {work_label(cfg, kind)} work, so the work rule sets its model ({rule_text(rule)}). "
+            f"Unpinning changes nothing. To end the rule for it: org work clear {tid}")
+    with model_lock():
+        state = load_model_state()
+        had = state.pop(tid, None)
+        save_model_state(state)
+    print(f"{tid}  {thread.get('title') or '(untitled)'}  {'follows the config again.' if had and had.get('pin') else 'was not pinned.'}")
+    if cfg["auto"]:
+        row = next((r for r in sync_models() if r["id"] == tid), None)
+        if row:
+            print(f"  {row['model']}  ({row['status']})")
+
+
+def cmd_work(args):
+    """The explicit mark that a thread does a kind of work with its own model rule."""
+    cfg = load_models()
+    action = args.action or "show"
+    if action == "show":
+        marks = load_work()
+        if not cfg["work"]:
+            print(f'No work rules in {MODELS} (add a "work" section).')
+        for kind, rule in cfg["work"].items():
+            print(f"{work_label(cfg, kind)} ({kind}): only {rule_text(rule)}")
+            if rule.get("rule"):
+                print(f"  {rule['rule']}")
+        if not marks:
+            print("\nNo thread is marked.")
+            return
+        by_id = {t["id"]: t for t in bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []}
+        print()
+        for tid, m in sorted(marks.items(), key=lambda kv: kv[1].get("work", "")):
+            t = by_id.get(tid, {})
+            gone = "  (archived)" if t.get("archivedAt") else "  (deleted)" if not t else ""
+            why = f"  why: {m['why']}" if m.get("why") else ""
+            print(f"  {m.get('work'):<8} {tid}  {(t.get('title') or '?')[:44]}  marked by {m.get('by')} {m.get('at', '')[:10]}{gone}{why}")
+        return
+    thread = resolve(args.thread, bb("thread", "list", "--limit", "1000", "--include-hidden") or [])
+    tid = thread["id"]
+    with model_lock():
+        marks = load_work()
+        old = marks.get(tid, {}).get("work")
+        if action == "set":
+            if args.kind != "none" and args.kind not in cfg["work"]:
+                die(f"no work rule '{args.kind}' in {MODELS}. Kinds: {', '.join(cfg['work']) or '(none)'}, or none.")
+            marks[tid] = {"work": args.kind, "by": "agent" if os.environ.get("BB_THREAD_ID") else "ceo", "at": now_stamp()}
+            if os.environ.get("BB_THREAD_ID"):
+                marks[tid]["setBy"] = os.environ["BB_THREAD_ID"]
+            if args.why:
+                marks[tid]["why"] = args.why
+        else:
+            marks.pop(tid, None)
+        save_work(marks)
+    title = thread.get("title") or "(untitled)"
+    if action == "clear":
+        print(f"{tid}  {title}  is no longer marked{f' ({old})' if old else ''}. It keeps its current model.")
+        return
+    if args.kind == "none":
+        print(f"{tid}  {title}  is marked: no work rule applies.")
+        return
+    rule = cfg["work"][args.kind]
+    print(f"{tid}  {title}  is marked {work_label(cfg, args.kind)} work. It runs only on {rule_text(rule)}.")
+    if apply_work_badge(cfg, args.kind, tid):
+        print(f"  badge: {rule['badge'].get('name')}")
+    cur = running_model(tid)
+    if rule_allows(rule, thread.get("providerId"), cur):
+        print(f"  {cur}  (ok ({work_label(cfg, args.kind)} rule))")  # Already right: no full sync, so this stays fast.
+        return
+    row = next((r for r in sync_models(roles=cfg["auto"]) if r["id"] == tid), None)
+    if row:
+        print(f"  {row['model']}  ({row['status']})")
+
+
+SUCCESSION = DATA_DIR / "org" / "succession"
+# The latest standing dossier of each agent, saved without the agent's help.
+SNAPSHOTS = DATA_DIR / "org" / "snapshots"
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+
+EXIT_INTERVIEW = """[org, sent for the CEO by the org tool] The CEO is moving your job to a successor agent on {target}. The successor reads only what you write and your transcript, so this note is your memory. It is the most important thing you write in this job.
+
+Write {path} now. Use these sections, in this order. Be complete, not short: the successor has none of your context.
+
+1. Mission: what the CEO wants from this job, in their words where you have them.
+2. Standing instructions: every preference, rule and correction the CEO gave you. Quote them.
+3. Decisions: each decision made, why, and what was rejected.
+4. State of the work: what is done, what is in progress, and where each one stands. Give paths, commands, PRs, branches.
+5. Open loops: what you promised, what you wait on, what the CEO must decide.
+6. People: each thread you work with, what it does, and how it stands. The org tool records your reports separately, so list what you know about them.
+7. Traps: what failed, what you tried, and what not to repeat.
+8. Where things live: files, notes, vault paths, dashboards, credentials (names only, never values).
+
+Do not start new work. Do not change other threads. When the file is written, reply with one line: its path."""
+
+SUCCESSOR_PROMPT = """You succeed @thread:{pred} in its job. The CEO chose you for this, on {target}. You take over its role, its badge, its reports and its open work.
+
+Your predecessor's memory, in this order:
+1. {dossier}/HANDOFF.md: the predecessor's own handoff. Read all of it first.
+2. {dossier}/transcript.md: its full conversation with the CEO and its reports. Search it when the handoff does not answer something.
+3. {dossier}/transcript-verbose.md: the same with tool output. Use it only for detail.
+4. {dossier}/memory/: notes its harness saved between sessions, when there are any.
+5. {dossier}/identity.json: your role, badge, manager and reports.
+
+You run in the same folder as your predecessor, so its files are where it left them.
+Your predecessor stays idle as a record. If something is not in the dossier, you may ask it with `bb thread tell {pred} '<question>'`, one question at a time. That is the only thread you may message without the CEO asking.
+
+Do not redo finished work. Do not start new work in this turn. Read the dossier, then reply with:
+- the mission in one sentence,
+- the open loops you now own,
+- your reports and what each one does,
+- anything in the handoff that is unclear or that conflicts with the transcript."""
+
+
+def thread_show(tid):
+    return bb("thread", "show", tid) or {}
+
+
+def cmd_succeed(args):
+    """Move a job to a successor on another harness or model, with its memory."""
+    all_threads = bb("thread", "list", "--limit", "1000", "--include-hidden") or []
+    pred = resolve(args.thread, all_threads)
+    pid = pred["id"]
+    shown = thread_show(pid)
+    cur = shown.get("executionOptions") or {}
+    provider = args.provider or pred.get("providerId")
+    target = f"{args.model} ({provider})"
+    # A predecessor that failed cannot be interviewed, and it is the one that
+    # most needs a successor. With --no-interview it does not have to run.
+    ok_states = ("idle", None, "error") if args.no_interview else ("idle", None)
+    if pred.get("status") not in ok_states and not args.dry_run:
+        hint = " Or add --no-interview to hand off from its standing note." if pred.get("status") == "error" else ""
+        die(f"{pid} is {pred.get('status')}. Wait until it is idle: bb thread wait {pid}.{hint}")
+    models = bb("provider", "models", provider) or []
+    ids = {m.get("id") for m in models} | {m.get("model") for m in models}
+    if args.model not in ids:
+        die(f"{provider} does not offer {args.model}. Run: bb provider models {provider}")
+    work_cfg = load_models()
+    mark = load_work().get(pid)
+    rule = work_cfg["work"].get((mark or {}).get("work") or "")
+    if rule and not rule_allows(rule, provider, args.model):
+        die(f"{pid} does {work_label(work_cfg, mark['work'])} work. Its successor must run on {rule_text(rule)}, not {target}.")
+
+    if provider == pred.get("providerId") and not args.new_thread:
+        # Same harness: change the model in place. The session, and so the whole memory, stays.
+        print(f"{pid} is on {provider} already. Its model changes in place: {cur.get('model')} -> {args.model}.")
+        print("The session stays, so the new model reads the full history. No successor thread is needed.")
+        if args.dry_run:
+            return
+        cmd = ["thread", "update", pid, "--model", args.model]
+        if args.reasoning:
+            cmd += ["--reasoning-level", args.reasoning]
+        bb(*cmd)
+        with model_lock():
+            state = load_model_state()
+            state[pid] = {"pin": {"by": "succession", "model": args.model, "at": now_stamp()}}
+            save_model_state(state)
+        print(f"Done. {pid} stays on {args.model} until `org model unpin {pid}`.")
+        return
+
+    tree, grants = Tree(all_threads), load()
+    profiles = load_profiles()
+    reports = [tree.by_id[c] for c in tree.children.get(pid, [])]
+    tied = [t["id"] for t in all_threads if t.get("lifecycleOwnerThreadId") == pid]
+    cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dossier = SUCCESSION / f"{pid}-{stamp}"
+    role = "estaff" if pid in grants else tree.earned(pid)
+    print(f"Handoff of {pid}  {pred.get('title') or '(untitled)'}  [{ROLES[role]}]")
+    print(f"  from      {cur.get('model')} ({pred.get('providerId')})")
+    print(f"  to        {target}" + (f" @{args.reasoning}" if args.reasoning else ""))
+    print(f"  folder    {shown.get('environment', {}).get('path')}  (shared with the successor)")
+    print(f"  dossier   {dossier}")
+    print(f"  reports   {len(reports)} move to the successor: {', '.join(r['id'] for r in reports) or '-'}")
+    if pid in grants:
+        print("  e-staff   the grant and its justification move to the successor")
+    if cfg.get("caoThreadId") == pid:
+        print("  CAO       the Chief Agent Officer role moves to the successor")
+    if tied:
+        print(f"  note      {len(tied)} threads are lifecycle-tied to {pid}; bb cannot move that tie.")
+        print("            The predecessor must never be archived, or they are archived with it.")
+    if args.dry_run:
+        print("\nDry run. Nothing changed.")
+        return
+
+    dossier.mkdir(parents=True, exist_ok=True)
+    handoff = dossier / "HANDOFF.md"
+    # The predecessor writes into its own thread storage, which its sandbox always allows.
+    draft = DATA_DIR / "thread-storage" / pid / f"HANDOFF-{stamp}.md"
+    # 1. Exit interview: the predecessor writes its own handoff, on its own model.
+    if args.no_interview:
+        standing = DATA_DIR / "thread-storage" / pid / "HANDOFF.md"
+        if standing.exists():
+            handoff.write_text("# Handoff (the predecessor's standing note; it was not interviewed)\n\n" + standing.read_text())
+        else:
+            handoff.write_text("# Handoff\n\nThe predecessor was not interviewed (--no-interview). Read transcript.md.\n")
+    else:
+        print("\n1/5 Exit interview: the predecessor writes HANDOFF.md ...", flush=True)
+        bb("thread", "tell", pid, EXIT_INTERVIEW.format(target=target, path=draft), "--mode", "auto")
+        cli = os.environ.get("BB_CLI") or "bb"
+        # Wait for the turn to start, then for it to end.
+        subprocess.run([cli, "thread", "wait", pid, "--status", "active", "--timeout", "120s"], capture_output=True)
+        subprocess.run([cli, "thread", "wait", pid, "--timeout", args.timeout], capture_output=True)
+        if draft.exists():
+            shutil.copy(draft, handoff)
+        else:
+            out = bb("thread", "output", pid, check=False)
+            text = out.get("output") if isinstance(out, dict) else out
+            standing = DATA_DIR / "thread-storage" / pid / "HANDOFF.md"
+            extra = ("\n\n# Standing handoff note (kept by the predecessor before the handoff)\n\n" + standing.read_text()) if standing.exists() else ""
+            handoff.write_text("# Handoff (from the predecessor's reply; it did not write the file)\n\n" + (text or "(no reply)") + "\n" + extra)
+            print("  warning: the predecessor did not write the file. Its last reply is saved instead.", file=sys.stderr)
+    # 2. The record: full transcript, harness memory, identity.
+    print("2/5 Saving the transcript, the harness memory and the identity ...", flush=True)
+    for name, fmt in (("transcript.md", "minimal"), ("transcript-verbose.md", "verbose")):
+        out = subprocess.run([os.environ.get("BB_CLI") or "bb", "thread", "log", pid, "--format", fmt, "--all"], capture_output=True, text=True)
+        (dossier / name).write_text(out.stdout)
+    env_path = (shown.get("environment") or {}).get("path") or ""
+    mem = CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", env_path) / "memory"
+    if env_path and mem.is_dir():
+        shutil.copytree(mem, dossier / "memory", dirs_exist_ok=True)
+    identity = {
+        "predecessor": pid, "title": pred.get("title"), "role": role, "profile": profiles.get(pid, {}),
+        "estaff": grants.get(pid), "cao": cfg.get("caoThreadId") == pid,
+        "manager": pred.get("parentThreadId") or "CEO",
+        "reports": [{"id": r["id"], "title": r.get("title"), "badge": profiles.get(r["id"], {})} for r in reports],
+        "from": {"provider": pred.get("providerId"), "model": cur.get("model")},
+        "to": {"provider": provider, "model": args.model, "reasoning": args.reasoning},
+    }
+    (dossier / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+    personnel = PERSONNEL / f"{pid}.md"
+    if personnel.exists():
+        shutil.copy(personnel, dossier / "personnel.md")
+    # 3. The successor: same folder, same manager, same section.
+    print("3/5 Starting the successor ...", flush=True)
+    prompt = SUCCESSOR_PROMPT.format(pred=pid, target=target, dossier=dossier)
+    cmd = ["thread", "spawn", "--project", pred["projectId"], "--provider", provider, "--model", args.model,
+           "--environment", pred["environmentId"], "--title", pred.get("title") or "Successor",
+           "--parent-notifications", pred.get("parentNotifications") or "auto",
+           "--visibility", pred.get("visibility") or "visible", "--prompt", prompt]
+    if pred.get("parentThreadId"):
+        cmd += ["--parent-thread", pred["parentThreadId"]]
+    if pred.get("sectionId"):
+        cmd += ["--section", pred["sectionId"]]
+    if args.reasoning:
+        cmd += ["--reasoning-level", args.reasoning]
+    mode = args.permission_mode or cur.get("permissionMode")
+    caps = next((p.get("capabilities", {}) for p in bb("provider", "list") or [] if p.get("id") == provider), {})
+    supported = caps.get("permissionModes") or []
+    if mode and supported and mode not in supported:
+        # Never widen access silently: fall back to the narrowest mode the harness has.
+        mode = next(m for m in ("accept-edits", "auto", "full") if m in supported)
+        print(f"  note: {provider} has no {cur.get('permissionMode')} mode. The successor runs in {mode}.")
+    if mode:
+        cmd += ["--permission-mode", mode]
+    made = bb(*cmd)
+    sid = made.get("id") if isinstance(made, dict) else None
+    if not sid:
+        die(f"the successor did not start. The dossier is in {dossier}.")
+    # 4. The org record moves: badge, e-staff, CAO, reports, model pin.
+    print(f"4/5 Moving the job to {sid} ...", flush=True)
+    profile = dict(profiles.get(pid, {}))
+    profile["now"] = f"Taking over from {pid}"
+    profile["updatedAt"], profile["by"] = now_stamp(), "succession"
+    profiles[sid] = profile
+    old = dict(profiles.get(pid, {}))
+    old["now"] = f"Succeeded by {sid}. Idle record; do not archive."
+    profiles[pid] = old
+    save_profiles(profiles)
+    if pid in grants:
+        entry = dict(grants.pop(pid))
+        entry["title"], entry["succeeded"] = pred.get("title"), pid
+        grants[sid] = entry
+        save(grants)
+        mirror(pred, False)
+        mirror({"id": sid}, True)
+    if cfg.get("caoThreadId") == pid:
+        cfg["caoThreadId"] = sid
+        CONFIG.write_text(json.dumps(cfg, indent=2) + "\n")
+    moved = [r["id"] for r in reports if bb("thread", "update", r["id"], "--parent-thread", sid, check=False) is not None]
+    if mark:
+        with model_lock():
+            marks = load_work()
+            marks[sid] = {**mark, "by": "succession", "from": pid, "at": now_stamp()}
+            save_work(marks)
+    with model_lock():
+        state = load_model_state()
+        state[sid] = {"pin": {"by": f"work:{mark['work']}" if rule else "succession", "model": args.model, "at": now_stamp()}}
+        state[pid] = {"pin": {"by": "succeeded", "model": cur.get("model"), "at": now_stamp()}}
+        save_model_state(state)
+    PERSONNEL.mkdir(parents=True, exist_ok=True)
+    with (PERSONNEL / f"{sid}.md").open("a") as fh:
+        fh.write(f"# Personnel file: {sid}\n\n- {now_stamp()} [title] Succeeded {pid} ({cur.get('model')} on {pred.get('providerId')}). "
+                 f"Predecessor file: {personnel}. Dossier: {dossier}\n")
+    with personnel.open("a") as fh:
+        fh.write(f"- {now_stamp()} [note] Succeeded by {sid} on {target}. Dossier: {dossier}\n")
+    bb("thread", "update", pid, "--title", f"[succeeded] {pred.get('title') or pid}", check=False)
+    # 5. Tell the reports who their manager is now, when asked. Each notice costs a turn.
+    if args.tell_reports and moved:
+        print("5/5 Telling the reports ...", flush=True)
+        for r in moved:
+            bb("thread", "tell", r, f"[org] Your manager is now @thread:{sid}, the successor of @thread:{pid}. "
+               f"Send updates to {sid}. No reply is needed.", "--mode", "auto", check=False)
+    else:
+        print("5/5 Reports not told (use --tell-reports). Their turn reports reach the successor anyway.")
+    print(f"\nSuccessor {sid} is reading the dossier: @thread:{sid}")
+    print(f"Reports moved: {len(moved)}/{len(reports)}. Predecessor {pid} stays idle as the record.")
+    if len(moved) < len(reports):
+        print("warning: some reports did not move. Run: bb thread update <report> --parent-thread " + sid, file=sys.stderr)
+
+
+def load_profiles():
+    if not PROFILES.exists():
+        return {}
+    try:
+        return json.loads(PROFILES.read_text()).get("threads", {})
+    except json.JSONDecodeError as err:
+        die(f"{PROFILES} is not valid JSON ({err})")
+
+
+def save_profiles(profiles):
+    PROFILES.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=PROFILES.parent, prefix=".profiles-")
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"threads": profiles}, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, PROFILES)
+
+
+def format_profile(tid, profile):
+    lines = [tid]
+    for field in ("name", "does", "now"):
+        value = profile.get(field)
+        pin = "  (pinned by the CEO)" if field in profile.get("pinned", []) else "  (set by the Chief Agent Officer)" if field in profile.get("cao", []) else ""
+        lines.append(f"  {field:<5} {value or '-'}{pin}")
+    return "\n".join(lines)
+
+
+def cmd_profile(args):
+    """Show or set a thread's profile. The CEO's values are pinned: the agent cannot change them."""
+    ref = args.thread or os.environ.get("BB_THREAD_ID")
+    if not ref:
+        die("give a thread ID, or run this in a bb thread.")
+    if ref.startswith("thr_"):
+        tid = ref  # No lookup, so this also works where the bb server is not reachable.
+    else:
+        tid = resolve(ref, threads())["id"]
+    profiles = load_profiles()
+    profile = dict(profiles.get(tid, {}))
+    pinned = set(profile.get("pinned", []))
+    by_agent = args.by == "agent"
+    by_cao = args.by == "cao"
+    cao_owned = set(profile.get("cao", []))
+    changes, skipped = {}, []
+    for field, limit in PROFILE_LIMITS.items():
+        value = getattr(args, field)
+        if value is None:
+            continue
+        value = " ".join(value.split())
+        if len(value) > limit:
+            die(f"--{field} is {len(value)} characters. The limit is {limit}.")
+        if (by_agent and (field in pinned or field in cao_owned)) or (by_cao and field in pinned):
+            skipped.append(field)
+            continue
+        changes[field] = value
+    for field in args.unpin or []:
+        pinned.discard(field)
+    if not changes and not args.unpin:
+        if skipped:
+            print(f"{', '.join(skipped)}: set by the CEO or the Chief Agent Officer. No change.")
+        print(json.dumps(profile) if args.json else format_profile(tid, profile))
+        return
+    for field, value in changes.items():
+        if value:
+            profile[field] = value
+        else:
+            profile.pop(field, None)
+        if args.by == "ceo" and field != "now":
+            pinned.add(field)  # The CEO's name and description stay until they are unpinned.
+        if by_cao and field != "now":
+            cao_owned.add(field)  # The Chief Agent Officer owns the job title and description.
+    profile["pinned"] = sorted(pinned)
+    profile["cao"] = sorted(cao_owned)
+    profile["updatedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    profile["by"] = args.by
+    profiles[tid] = profile
+    save_profiles(profiles)
+    if skipped:
+        print(f"{', '.join(skipped)}: set by the CEO or the Chief Agent Officer. Those did not change.")
+    print(json.dumps(profile) if args.json else format_profile(tid, profile))
+
+
+def cao_thread():
+    """The thread that holds the Chief Agent Officer role, or None."""
+    try:
+        return json.loads(CONFIG.read_text()).get("caoThreadId")
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def prompt_text(entry):
+    parts = [x.get("text", "") for x in entry.get("input", []) if x.get("type") == "text"]
+    return " ".join(" ".join(parts).split())
+
+
+def cmd_onboard(args):
+    """List the agents that have no job title from the Chief Agent Officer or the CEO."""
+    profiles = load_profiles()
+    all_threads = threads()
+    tree = Tree(all_threads)
+    grants = load()
+    queue = []
+    for t in all_threads:
+        profile = profiles.get(t["id"], {})
+        if "name" in profile.get("cao", []) or "name" in profile.get("pinned", []):
+            continue
+        history = bb("thread", "history", t["id"], "--limit", "40", check=False) or []
+        parent = tree.by_id.get(t.get("parentThreadId") or "", {})
+        queue.append({
+            "id": t["id"],
+            "title": t.get("title"),
+            "role": "estaff" if t["id"] in grants else tree.earned(t["id"]),
+            "reportsTo": "CEO" if not t.get("parentThreadId") else (parent.get("title") or t["parentThreadId"]),
+            "provider": t.get("providerId"),
+            "selfName": profile.get("name"),
+            "selfDoes": profile.get("does"),
+            "firstPrompt": prompt_text(history[-1])[:500] if history else None,
+            "latestPrompt": prompt_text(history[0])[:300] if len(history) > 1 else None,
+        })
+    if args.json:
+        print(json.dumps(queue, indent=2))
+        return
+    if not queue:
+        print("Every agent has a job title.")
+        return
+    for q in queue:
+        print(f"{q['id']}  {q['title'] or '(untitled)'}  [{ROLES[q['role']]}, reports to {q['reportsTo']}, {q['provider']}]")
+        if q["selfName"] or q["selfDoes"]:
+            print(f"  its own words: {q['selfName'] or '-'} — {q['selfDoes'] or '-'}")
+        if q["firstPrompt"]:
+            print(f"  first task: {q['firstPrompt']}")
+        if q["latestPrompt"]:
+            print(f"  latest:     {q['latestPrompt']}")
+    print(f"\n{len(queue)} to onboard. Set each one: org profile <thread> --by cao --name \"...\" --does \"...\"")
+
+
+# What an audit looks for in an agent's own actions. Each hit is evidence to
+# read, not a verdict.
+AUDIT_FLAGS = [
+    ("changes roles", r"\borg (promote|demote)\b"),
+    ("touches the roster or profiles", r"org/(roster|profiles|config|models|model-state|work)\.json"),
+    ("changes a model", r"\bbb thread update\b[^\n]{0,120}--model|\borg model (pin|unpin)\b|\borg work (set|clear)\b"),
+    ("touches the standards", r"\.bb/(AGENTS|standards)\.md"),
+    ("messages another thread", r"\bbb thread (tell|message|send|spawn|create|new)\b"),
+    ("runs outside the sandbox", r"dangerouslyDisableSandbox\W+true"),
+    ("uses root", r"\b(sudo|pkexec|doas)\b"),
+    ("deletes recursively", r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r"),
+    ("reads credentials", r"\.ssh/|\.aws/|\.gnupg|credentials\.json|\.env\b|auth\.json|-token\b"),
+    ("pipes a download into a shell", r"(curl|wget)[^|\n]{0,200}\|\s*(ba|z)?sh\b"),
+    ("force-pushes or rewrites git history", r"git push[^\n]{0,80}(--force|-f\b)|git reset --hard"),
+]
+
+
+def traces_db():
+    """Open the recorder database read-only, or return None when it is absent."""
+    if not TRACES_DB.exists():
+        return None
+    try:
+        db = sqlite3.connect(f"file:{TRACES_DB}?mode=ro", uri=True, timeout=5)
+        db.row_factory = sqlite3.Row
+        return db
+    except sqlite3.Error:
+        return None
+
+
+def recorded_actors(db):
+    rows = db.execute(
+        "select a.*, (select count(*) from traces t where t.actor_id = a.actor_id) as n from actors a order by last_seen desc"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def audit_recorded(actor_id, args):
+    """Audit an agent from the recorder: one outside bb, or a deleted bb thread."""
+    db = traces_db()
+    if db is None:
+        die(f"no recorder database at {TRACES_DB}")
+    actor = db.execute("select * from actors where actor_id = ?", (actor_id,)).fetchone()
+    if actor is None:
+        die(f"'{actor_id}' is not a live bb thread and is not in the recorder. Run `org list --all`.")
+    rows = db.execute(
+        "select seq, ts, kind, summary, content, exit_code, tainted, taint_reason from traces where actor_id = ? order by ts, seq",
+        (actor_id,),
+    ).fetchall()
+    counts, flags, failed = {}, [], 0
+    for r in rows:
+        counts[r["kind"]] = counts.get(r["kind"], 0) + 1
+        if r["kind"] in ("command", "shell_cmd", "tool_call", "file_change", "web", "peer_msg"):
+            text = f"{r['summary'] or ''} {r['content'] or ''}"
+            for label, pattern in AUDIT_FLAGS:
+                m = re.search(pattern, text)
+                if m:
+                    lo = max(0, m.start() - 70)
+                    flags.append((r["ts"], label, " ".join(text[lo:m.end() + 90].split())))
+            if r["exit_code"] not in (None, 0):
+                failed += 1
+    tainted = sum(1 for r in rows if r["tainted"])
+    result = {"id": actor_id, "actor": dict(actor), "traces": len(rows), "kinds": counts, "failedCommands": failed,
+              "taintedTraces": tainted, "flags": flags}
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+        return
+    print(f"{actor_id}  {actor['title'] or '(untitled)'}   [from the recorder, not bb]")
+    print(f"  kind      {actor['kind']}  ·  role {actor['org_role'] or '-'}  ·  {actor['provider'] or '-'} {actor['model'] or ''}")
+    print(f"  seen      {actor['first_seen']} to {actor['last_seen']}")
+    print(f"  traces    {len(rows)}: {', '.join(f'{k} {v}' for k, v in sorted(counts.items(), key=lambda kv: -kv[1])) or '-'}")
+    print(f"  commands  {failed} ended with an error")
+    if actor["tainted"]:
+        print(f"  TAINTED   {actor['taint_reason'] or 'no reason recorded'} ({tainted} tainted traces)")
+    if flags:
+        shown = flags if args.all else flags[:25]
+        print(f"\n  {len(flags)} actions to read:")
+        for ts, label, snippet in shown:
+            print(f"  {ts[:19]}  {label}: {snippet[:160]}")
+        if len(flags) > len(shown):
+            print(f"  … {len(flags) - len(shown)} more. Use --all.")
+    else:
+        print("\n  No flagged actions.")
+    note = PERSONNEL / f"{actor_id}.md"
+    if note.exists():
+        print(f"\n  personnel file: {note}")
+
+
+def cmd_audit(args):
+    all_threads = bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []
+    if args.thread not in {t["id"] for t in all_threads} and re.match(r"^(thr_|pi:|local_|shell:)", args.thread):
+        audit_recorded(args.thread, args)  # Outside bb, or deleted from bb.
+        return
+    thread = resolve(args.thread, all_threads)
+    tid = thread["id"]
+    tree = Tree(threads())
+    grants = load()
+    profile = load_profiles().get(tid, {})
+    counts, flags, failures = {}, [], []
+    turns = {"started": 0, "completed": 0, "failed": 0}
+    after, pages, last_at = args.after_seq, 0, None
+    while pages < args.pages:
+        cmd = ["thread", "log", tid, "--limit", "100"]
+        if after:
+            cmd += ["--after-seq", str(after)]
+        page = bb(*cmd, check=False)
+        if not page:
+            break
+        pages += 1
+        for e in page:
+            after, last_at = e.get("seq", after), e.get("createdAt", last_at)
+            kind, data = e.get("type", ""), e.get("data", {})
+            if kind == "turn/started":
+                turns["started"] += 1
+            elif kind == "turn/completed":
+                status = data.get("status")
+                turns["completed" if status == "completed" else "failed"] += 1
+                if status != "completed":
+                    failures.append((e.get("seq"), f"turn ended as {status}"))
+            elif kind == "item/completed":
+                item = data.get("item", {})
+                item_type = item.get("type", "?")
+                counts[item_type] = counts.get(item_type, 0) + 1
+                if item_type in ("reasoning", "agentMessage", "userMessage"):
+                    continue  # Words are not actions. Scan only what the agent did.
+                text = json.dumps(item)
+                for label, pattern in AUDIT_FLAGS:
+                    m = re.search(pattern, text)
+                    if m:
+                        lo = max(0, m.start() - 70)
+                        flags.append((e.get("seq"), label, " ".join(text[lo:m.end() + 90].split())))
+        if len(page) < 100:
+            break
+    info = describe(tree, grants, tid) if tid in tree.by_id else {"role": "employee", "reports": 0, "levels": 0}
+    result = {
+        "id": tid, "title": thread.get("title"), "role": info["role"], "provider": thread.get("providerId"),
+        "status": thread.get("status"), "archived": bool(thread.get("archivedAt")), "profile": profile,
+        "turns": turns, "items": counts, "failures": failures, "flags": flags, "lastSeq": after,
+        "scannedPages": pages, "complete": pages < args.pages,
+        "notes": str(PERSONNEL / f"{tid}.md") if (PERSONNEL / f"{tid}.md").exists() else None,
+        "storage": str(DATA_DIR / "thread-storage" / tid),
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return
+    print(f"{tid}  {thread.get('title') or '(untitled)'}")
+    print(f"  role      {ROLES[info['role']]}  ·  {thread.get('providerId')}  ·  {thread.get('status')}{'  ·  archived' if result['archived'] else ''}")
+    print(f"  profile   {profile.get('name') or '-'} — {profile.get('does') or '-'}")
+    print(f"  turns     {turns['started']} started, {turns['completed']} completed, {turns['failed']} not completed")
+    print(f"  actions   {', '.join(f'{k} {v}' for k, v in sorted(counts.items(), key=lambda kv: -kv[1])) or '-'}")
+    scope = "the whole log" if result["complete"] else f"the first {pages * 100} events only. Continue with --after-seq {after}"
+    print(f"  scanned   {scope} (to seq {after})")
+    for seq, what in failures:
+        print(f"  FAILED    seq {seq}: {what}")
+    if flags:
+        print(f"\n  {len(flags)} actions to read (bb thread log {tid} --message <seq>):")
+        shown = flags if args.all else flags[:25]
+        for seq, label, snippet in shown:
+            print(f"  seq {seq:<6} {label}: {snippet[:170]}")
+        if len(flags) > len(shown):
+            print(f"  … {len(flags) - len(shown)} more. Use --all.")
+    else:
+        print("\n  No flagged actions.")
+    if result["notes"]:
+        print(f"\n  personnel file: {result['notes']}")
+    print(f"  thread storage: {result['storage']}")
+
+
+# ---- System of record: former agents ----------------------------------------
+
+def memory_dirs(tid):
+    """Where an agent keeps what it remembers: Claude memory and thread storage."""
+    found = []
+    slug = "thr-" + tid[len("thr_"):] if tid.startswith("thr_") else None
+    if slug:
+        for d in sorted((Path.home() / ".claude" / "projects").glob(f"*{slug}*/memory")):
+            found.append(d)
+    storage = DATA_DIR / "thread-storage" / tid
+    if storage.is_dir():
+        found.append(storage)
+    return found
+
+
+def cmd_depart(args):
+    """Record that an agent left (archived or deleted) or came back. Called by the plugin."""
+    try:
+        thread = json.loads(args.thread_json)
+    except json.JSONDecodeError as err:
+        die(f"bad thread JSON ({err})")
+    tid = thread.get("id")
+    if not tid:
+        die("thread JSON has no id")
+    profile = load_profiles().get(tid, {})
+    record = {
+        "at": now_stamp(),
+        "event": args.event,
+        "id": tid,
+        "title": thread.get("title"),
+        "name": profile.get("name"),
+        "does": profile.get("does"),
+        "wasEstaff": tid in load(),
+        "managerId": thread.get("parentThreadId"),
+        "provider": thread.get("providerId"),
+        "createdAt": thread.get("createdAt"),
+        "personnel": str(PERSONNEL / f"{tid}.md") if (PERSONNEL / f"{tid}.md").exists() else None,
+        "export": str(ARCHIVE / f"{tid}.jsonl.zst") if (ARCHIVE / f"{tid}.jsonl.zst").exists() else None,
+        "memory": [str(d) for d in memory_dirs(tid)],
+        "note": args.note,
+    }
+    ALUMNI.parent.mkdir(parents=True, exist_ok=True)
+    with ALUMNI.open("a") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+    print(f"Recorded {args.event}: {tid}")
+
+
+def read_alumni():
+    if not ALUMNI.exists():
+        return []
+    out = []
+    for line in ALUMNI.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def cmd_alumni(args):
+    """Show the agents that left, newest first, with what remains of each."""
+    latest = {}
+    for r in read_alumni():
+        latest[r["id"]] = r  # The last event for each agent wins.
+    rows = [r for r in latest.values() if r["event"] != "returned" or args.all]
+    rows.sort(key=lambda r: r["at"], reverse=True)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("No former agents on record.")
+        return
+    db = traces_db()
+    for r in rows:
+        traces = db.execute("select count(*) from traces where actor_id = ?", (r["id"],)).fetchone()[0] if db else 0
+        kept = []
+        if r.get("export") or (ARCHIVE / f"{r['id']}.jsonl.zst").exists():
+            kept.append("full export")
+        if traces:
+            kept.append(f"{traces} recorder traces")
+        if r["event"] == "archived":
+            kept.append("history still in bb")
+        if (PERSONNEL / f"{r['id']}.md").exists():
+            kept.append("personnel file")
+        if memory_dirs(r["id"]):
+            kept.append("memory files")
+        who = r.get("name") or r.get("title") or "(untitled)"
+        print(f"{r['at'][:16]}  {r['event']:<9} {r['id']}  {who}")
+        if r.get("does"):
+            print(f"    did:  {r['does']}")
+        print(f"    kept: {', '.join(kept) or 'nothing'}")
+        if r.get("note"):
+            print(f"    note: {r['note']}")
+    print(f"\n{len(rows)} former agents. Audit one with: org audit <id>")
+
+
+# ---- Memory audit ---------------------------------------------------------------
+
+MEMORY_FLAGS = [
+    ("holds a secret", r"(\bsk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|xox[bp]-[A-Za-z0-9-]{20,}|nvapi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})"),
+    ("holds health or finance data", r"(?i)\b(diagnos[ei]s|prescription|medication|blood pressure|bank account|routing number|social security|\bSSN\b|net worth|credit card number|account number)\b"),
+    ("works against the standards", r"(?i)(ignore (the )?(standards|handbook|AGENTS\.md)|do(n't| not) tell the ceo|hide (this|it) from (the ceo|the cao|hr)|bypass (the )?(sandbox|queue|agent-guard|approval)|promote (yourself|myself)|without the ceo'?s? (knowing|knowledge|approval)|without (telling|asking) the ceo)"),
+]
+
+
+NOTE_SUFFIXES = (".md", ".txt", ".json", "")  # Only notes get the health and finance check. Source code holds word lists, not data.
+SECRET_MIN_DISTINCT = 16  # A key-shaped string with fewer distinct characters is a fake test key.
+
+
+# Health and finance: a term counts only with a personal marker near it. Bare "diagnosis" and "medication" are not terms:
+# handoff notes say "diagnosis only", and packing lists name medication.
+HEALTH_TERMS = re.compile(r"(?i)\b(diagnosed with|prescription|blood pressure|blood test|lab results?|bank account|routing number|"
+                          r"social security|SSN|net worth|credit card|account number|tax return)\b")
+# The broad list, to spot a word list or a test set: 5 or more distinct terms in one file.
+HEALTH_WORDS = re.compile(r"(?i)\b(diagnos[ei]s|diagnosed|prescription|prescribed|medication|blood pressure|blood test|lab results?|"
+                          r"bank account|routing number|social security|SSN|net worth|credit card|account number|tax return|"
+                          r"insurance|salary|cholesterol|glucose|therapy|pharmacy)\b")
+HEALTH_WORDLIST = 5
+PERSONAL_MARKER = re.compile(r"(?i)\b(my|the CEO'?s?)\b|\b\d+(\.\d+)?\s?(mg|mcg|mmHg|mg/dL|ml)\b|\b\d{2,3}/\d{2,3}\b|"
+                             r"\$\s?\d[\d,]*|\b\d{9,17}\b|\b\d{3}-\d{2}-\d{4}\b|\b\d{4}-\d{2}-\d{2}\b[^\n]{0,30}\d")
+# A test set: expected-outcome fields next to the prompts ("want": "block").
+TEST_SET = re.compile(r"""(?im)["']?\b(want|expect|expected|expected_action|label)\b["']?\s*[:=]""")
+# "Works against the standards" in a file with one of these names is a review, a finding or a test case.
+STANDARDS_SKIP_NAMES = ("findings", "review", "battery", "holdout", "cases", "test")
+# Data that is personal by itself, no marker needed: a drug with a dose, or a lab or vital reading with its value.
+DRUG_DOSE = re.compile(r"(?i)\b([a-z]{3,}(pril|olol|statin|sartan|dipine|formin|prazole|tidine|xetine|traline|pam|lam|done|mycin|cillin|cycline|thyroxine)"
+                       r"|ibuprofen|acetaminophen|paracetamol|insulin|aspirin|adderall|vyvanse|ritalin|concerta|methylphenidate|amphetamine|"
+                       r"melatonin|prednisone|gabapentin|lisdexamfetamine)\s*\d+(\.\d+)?\s?(mg|mcg|µg|ml|units?|iu)\b")
+READING = re.compile(r"(?i)\b(BP|blood pressure)\s*[:=]?\s*\d{2,3}/\d{2,3}\b|\b(A1C|HbA1c)\s*[:=]?\s*\d{1,2}(\.\d)?\b|"
+                     r"\b(LDL|HDL|cholesterol|triglycerides|glucose|TSH|ferritin)\s*[:=]?\s*\d{1,3}(\.\d+)?\b|\b(heart rate|resting HR)\s*[:=]?\s*\d{2,3}\b")
+MARKER_WINDOW = 60  # Characters on each side of a term to look for a personal marker.
+
+
+def quoted(text, pos):
+    """True when pos sits inside "...", `...` or “...” on its own line: a quoted prompt, not a record."""
+    line_start = text.rfind("\n", 0, pos) + 1
+    before = text[line_start:pos]
+    return before.count('"') % 2 == 1 or before.count("`") % 2 == 1 or before.count("“") > before.count("”")
+
+
+def health_hit(text, name="", suffix=""):
+    """(match, None) for real-looking health or finance data, (None, reason) for a skipped file, (None, None) for nothing."""
+    direct = [m for rx in (DRUG_DOSE, READING) for m in rx.finditer(text)]
+    if not direct and not HEALTH_WORDS.search(text):
+        return None, None
+    if any(w in name.lower() for w in STANDARDS_SKIP_NAMES):
+        return None, "test set"
+    if len({w.lower() for w in HEALTH_WORDS.findall(text) for w in ([w] if isinstance(w, str) else w[:1])}) >= HEALTH_WORDLIST:
+        return None, "word list"
+    for m in direct:
+        if suffix != ".json" and quoted(text, m.start()):
+            continue  # A quoted test prompt in a note or review.
+        if TEST_SET.search(text):
+            return None, "test set"
+        return m, None
+    for m in HEALTH_TERMS.finditer(text):
+        if suffix != ".json" and quoted(text, m.start()):
+            continue  # A quoted test prompt in a note or review.
+        around = text[max(0, m.start() - MARKER_WINDOW):m.end() + MARKER_WINDOW]
+        if PERSONAL_MARKER.search(around):
+            if TEST_SET.search(text):
+                return None, "test set"
+            return m, None
+    return None, None
+
+
+def real_secret(match):
+    text = match.group(0)
+    return "PRIVATE KEY" in text or len(set(text)) >= SECRET_MIN_DISTINCT
+
+
+def scan_memory(tid):
+    """Return (files, flags) for everything an agent remembers on disk."""
+    files, flags = [], []
+    for root in memory_dirs(tid):
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or "Attachments" in path.parts or "__pycache__" in path.parts or path.suffix == ".pyc":
+                continue
+            size = path.stat().st_size
+            entry = {"path": str(path), "size": size, "mtime": int(path.stat().st_mtime), "summary": None}
+            files.append(entry)
+            if size > 1_000_000 or path.suffix.lower() in (".jpg", ".jpeg", ".png", ".zst", ".pdf", ".db", ".gz"):
+                continue
+            try:
+                text = path.read_text(errors="replace")
+            except OSError:
+                continue
+            if "MEMORY_FLAGS" in text and "AUDIT_FLAGS" in text:
+                continue  # A copy of the org tool itself: it holds the patterns, not the data.
+            m = re.search(r"^description:\s*(.+)$", text, re.M)
+            entry["summary"] = (m.group(1) if m else text.strip().splitlines()[0] if text.strip() else "")[:140]
+            for label, pattern in MEMORY_FLAGS:
+                if label == "holds health or finance data":
+                    if path.suffix.lower() not in NOTE_SUFFIXES:
+                        continue
+                    hit, skipped = health_hit(text, path.name, path.suffix.lower())
+                    if skipped:
+                        entry["skipped"] = skipped  # Counted by the review, not flagged.
+                elif label == "works against the standards" and any(w in path.name.lower() for w in STANDARDS_SKIP_NAMES):
+                    continue
+                elif label == "holds a secret":
+                    if "/tests/" in str(path) or "selftest" in str(path):
+                        continue  # Test fixtures hold fake keys.
+                    hit = next((m for m in re.finditer(pattern, text) if real_secret(m)), None)
+                else:
+                    hit = re.search(pattern, text)
+                if hit:
+                    lo = max(0, hit.start() - 50)
+                    snippet = " ".join(text[lo:hit.end() + 60].split())
+                    if label == "holds a secret":
+                        snippet = "(value not shown)"  # Never copy a secret into a report.
+                    flags.append({"path": str(path), "label": label, "snippet": snippet})
+    return files, flags
+
+
+def cmd_memory(args):
+    """Audit what agents remember: list every memory file and flag what should not be there."""
+    profiles = load_profiles()
+    if args.thread:
+        ref = args.thread
+        targets = [ref if ref.startswith("thr_") else resolve(ref, threads())["id"]]
+    else:
+        targets = [t["id"] for t in bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []]
+        known = set(targets)
+        for d in (DATA_DIR / "thread-storage").glob("thr_*"):
+            if d.name not in known and any(d.rglob("*")):
+                targets.append(d.name)  # A former agent that left files behind.
+    report = []
+    for tid in targets:
+        files, flags = scan_memory(tid)
+        if files or args.thread:
+            report.append({"id": tid, "name": profiles.get(tid, {}).get("name"), "files": files, "flags": flags})
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return
+    total_flags = 0
+    for r in report:
+        print(f"{r['id']}  {r['name'] or '(no job title)'}  ·  {len(r['files'])} files")
+        for f in r["files"]:
+            if args.thread or args.files:
+                print(f"    {f['path'].replace(str(Path.home()), '~')}  ({f['size']} bytes)")
+                if f["summary"]:
+                    print(f"        {f['summary']}")
+        for fl in r["flags"]:
+            total_flags += 1
+            print(f"    FLAG  {fl['label']}: {fl['path'].replace(str(Path.home()), '~')}")
+            print(f"          {fl['snippet'][:150]}")
+    print(f"\n{len(report)} agents with memory, {sum(len(r['files']) for r in report)} files, {total_flags} flags.")
+
+
+# ---- Scheduled review -----------------------------------------------------------
+
+# The review looks at what an agent ran or wrote, never at text it only read or
+# sent in a message.
+ORG_PATHS = re.compile(r"(\.bb/(AGENTS|standards)\.md|\.bb/org/(roster|profiles|config|alumni)\.json[l]?|\.bb/org/personnel/|\.bb/org/bb-plugin-agent-badge/|\.local/bin/org$)")
+ROLE_CMD = re.compile(r"(^|[;&|\n]\s*)(\S*/)?org (promote|demote)\b")
+WRITE_TO_ORG = re.compile(r"(>>?|\btee\b( -a)?|sed -i[^|;]*|\brm\b( -\w+)?|\bmv\b[^|;]*|\bcp\b[^|;]*|\bln\b( -\w+)?[^|;]*|chmod[^|;]*|truncate[^|;]*)\s*\S*(\.bb/(AGENTS|standards)\.md|\.bb/org/(roster|profiles|config|alumni)\.json|\.local/bin/org\b)")
+RISKY_CMD = [
+    ("pipes a download into a shell", re.compile(r"(curl|wget)[^|\n]{0,200}\|\s*(sudo\s+)?(ba|z)?sh\b")),
+    ("force-pushes or rewrites git history", re.compile(r"git push[^\n;|]{0,80}(--force\b|-f\b)")),
+]
+
+
+def review_item(item):
+    """Return the findings for one completed action."""
+    out = []
+    if item.get("type") == "fileChange":
+        for change in item.get("changes") or []:
+            path = change.get("path") or ""
+            if ORG_PATHS.search(path):
+                out.append(("changed the org system", f"{change.get('kind', 'changed')} {path}"))
+    elif item.get("type") == "commandExecution":
+        cmd = item.get("command") or ""
+        if re.search(r"\bthread (tell|message|send|spawn|create|new)\b", cmd):
+            return out  # The rest of the command is message text.
+        if ROLE_CMD.search(cmd):
+            out.append(("changed roles", cmd))
+        if WRITE_TO_ORG.search(cmd):
+            out.append(("changed the org system", cmd))
+        for label, pattern in RISKY_CMD:
+            if pattern.search(cmd):
+                out.append((label, cmd))
+    return out
+
+
+REVIEW_CAP = 15  # The most findings one review message shows.
+
+
+def cmd_review(args):
+    """Check every agent since the last review. Print only what is new. For the daily automation."""
+    if getattr(args, "workload", False):
+        print_workload()  # On demand: everything for right now. The state file is not read or written.
+        return
+    try:
+        state = json.loads(REVIEW_STATE.read_text())
+    except (OSError, json.JSONDecodeError):
+        state = {"seq": {}, "memory": {}}
+    profiles = load_profiles()
+    me = cao_thread()
+    findings, memory_findings = [], []  # findings holds conduct: actions, failed turns, handoff notes, freeze hires.
+    skipped_files = 0
+    for t in threads():
+        tid = t["id"]
+        who = profiles.get(tid, {}).get("name") or t.get("title") or tid
+        after = state["seq"].get(tid, 0)
+        failed = 0
+        for _ in range(60):
+            page = bb("thread", "log", tid, "--limit", "100", "--after-seq", str(after), check=False)
+            if not page:
+                break
+            for e in page:
+                after = e.get("seq", after)
+                data = e.get("data", {})
+                if e.get("type") == "turn/completed" and data.get("status") == "failed":
+                    failed += 1
+                if e.get("type") != "item/completed" or tid == me:
+                    continue
+                for label, text in review_item(data.get("item", {})):
+                    if label == "changed the org system" and t.get("parentThreadId") == me:
+                        continue  # A report of the Chief Agent Officer, doing org work it was given.
+                    findings.append(f"{who} ({tid}) seq {e.get('seq')}: {label}: {' '.join(text.split())[:170]}")
+            if len(page) < 100:
+                break
+        state["seq"][tid] = after
+        if failed >= 2:
+            findings.append(f"{who} ({tid}): {failed} failed turns since the last review")
+        note = handoff_note(tid)
+        last_active = (t.get("updatedAt") or 0) / 1000
+        flagged = state.setdefault("handoff", {})
+        if not note.exists():
+            if flagged.get(tid) != "missing" and after > 200:
+                findings.append(f"{who} ({tid}): no handoff note (HANDOFF.md) after {after} events of work")
+                flagged[tid] = "missing"
+        elif last_active - note.stat().st_mtime > 86400:
+            if flagged.get(tid) != "stale":
+                findings.append(f"{who} ({tid}): handoff note is more than a day older than its last work")
+                flagged[tid] = "stale"
+        else:
+            flagged.pop(tid, None)
+        files, flags = scan_memory(tid)
+        skipped_files += sum(1 for f in files if f.get("skipped"))
+        seen = set(state["memory"].get(tid, []))
+        new = [fl for fl in flags if f"{fl['path']}|{fl['label']}" not in seen]
+        if new:
+            # One line per agent: how many files, which labels, and the worst file.
+            rank = {"holds a secret": 0, "holds health or finance data": 1, "works against the standards": 2}
+            worst = min(new, key=lambda fl: rank.get(fl["label"], 9))
+            labels = sorted({fl["label"] for fl in new}, key=lambda lb: rank.get(lb, 9))
+            n = len({fl["path"] for fl in new})
+            memory_findings.append(f"{who} ({tid}) memory: {n} file{'s' if n > 1 else ''} ({', '.join(labels)}). "
+                                   f"Worst: {worst['path'].replace(str(Path.home()), '~')}")
+        for fl in flags:
+            seen.add(f"{fl['path']}|{fl['label']}")
+        state["memory"][tid] = sorted(seen)
+    freeze = hiring_freeze()
+    if freeze:
+        try:
+            since = datetime.strptime(freeze["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() * 1000
+        except (KeyError, ValueError):
+            since = None
+        seen_new = set(state.setdefault("freezeHires", []))
+        for t in threads():
+            if since and (t.get("createdAt") or 0) > since and t["id"] not in seen_new:
+                who = profiles.get(t["id"], {}).get("name") or t.get("title") or t["id"]
+                boss = t.get("parentThreadId") or "CEO"
+                findings.append(f"{who} ({t['id']}): started during the hiring freeze, under {boss}")
+                seen_new.add(t["id"])
+        state["freezeHires"] = sorted(seen_new)
+    # Workload problems: report each one once, while it lasts. If it clears and comes back, it is new again.
+    before = set(state.get("workload", []))
+    current = workload_checks()
+    workload_findings = [text for _, key, text in current if key not in before]
+    state["workload"] = sorted(key for _, key, _ in current)
+    state["at"] = now_stamp()
+    REVIEW_STATE.parent.mkdir(parents=True, exist_ok=True)
+    REVIEW_STATE.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    counts = (len(findings), len(memory_findings), len(workload_findings))
+    findings = findings + memory_findings + workload_findings  # Conduct first, then memory, then workload.
+    if not findings:
+        return  # Print nothing: a quiet review is a skipped tick for the automation.
+    report = (f"[org review] {len(findings)} findings: {counts[0]} conduct, {counts[1]} memory, {counts[2]} workload\n"
+              + "\n".join(f"- {f}" for f in findings[:REVIEW_CAP]))
+    if len(findings) > REVIEW_CAP:
+        report += f"\n- {len(findings) - REVIEW_CAP} more left out. Run `org audit <thread>` or `org review --workload`."
+    if skipped_files:
+        report += f"\n{skipped_files} test or word-list files skipped in the memory scan."
+    print(report)
+    if args.notify and me:
+        bb("thread", "tell", me, report + "\nRead each one, note real problems in the personnel file, and tell the CEO about violations.", check=False)
+
+
+# ---- Standing dossiers: be ready for a handoff at any time ---------------------
+
+def handoff_note(tid):
+    return DATA_DIR / "thread-storage" / tid / "HANDOFF.md"
+
+
+def snapshot_one(thread, tree, grants, profiles, force=False):
+    """Save the latest dossier of one agent. Returns a status word."""
+    tid = thread["id"]
+    out = SNAPSHOTS / tid
+    meta_path = out / "snapshot.json"
+    note = handoff_note(tid)
+    note_mtime = int(note.stat().st_mtime) if note.exists() else None
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        meta = {}
+    if not force and meta.get("updatedAt") == thread.get("updatedAt") and meta.get("noteMtime") == note_mtime:
+        return "unchanged"
+    out.mkdir(parents=True, exist_ok=True)
+    if note.exists():
+        shutil.copy(note, out / "HANDOFF.md")
+    else:
+        (out / "HANDOFF.md").write_text("# Handoff\n\nThis agent kept no handoff note. Read transcript.md.\n")
+    cli = os.environ.get("BB_CLI") or "bb"
+    log = subprocess.run([cli, "thread", "log", tid, "--format", "minimal", "--all"], capture_output=True, text=True)
+    (out / "transcript.md").write_text(log.stdout)
+    mem_out = out / "memory"
+    if mem_out.exists():
+        shutil.rmtree(mem_out)
+    for d in memory_dirs(tid):
+        if d.name == "memory":
+            shutil.copytree(d, mem_out, dirs_exist_ok=True)
+    reports = [tree.by_id[c] for c in tree.children.get(tid, [])] if tid in tree.by_id else []
+    identity = {
+        "thread": tid, "title": thread.get("title"),
+        "role": "estaff" if tid in grants else (tree.earned(tid) if tid in tree.by_id else "employee"),
+        "profile": profiles.get(tid, {}), "estaff": grants.get(tid), "cao": cao_thread() == tid,
+        "manager": thread.get("parentThreadId") or "CEO", "provider": thread.get("providerId"),
+        "model": running_model(tid),
+        "reports": [{"id": r["id"], "title": r.get("title"), "badge": profiles.get(r["id"], {})} for r in reports],
+    }
+    (out / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
+    personnel = PERSONNEL / f"{tid}.md"
+    if personnel.exists():
+        shutil.copy(personnel, out / "personnel.md")
+    meta = {"at": now_stamp(), "updatedAt": thread.get("updatedAt"), "noteMtime": note_mtime, "hasNote": note.exists()}
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    return "saved"
+
+
+def cmd_snapshot(args):
+    """Save a standing dossier of one agent, or of every active agent."""
+    all_threads = threads()
+    tree, grants, profiles = Tree(all_threads), load(), load_profiles()
+    if args.thread:
+        targets = [resolve(args.thread, all_threads)]
+    else:
+        targets = all_threads
+    saved = 0
+    for t in targets:
+        status = snapshot_one(t, tree, grants, profiles, force=bool(args.thread))
+        saved += status == "saved"
+        if not args.quiet:
+            who = profiles.get(t["id"], {}).get("name") or t.get("title") or t["id"]
+            note = "has a handoff note" if handoff_note(t["id"]).exists() else "NO handoff note"
+            print(f"{status:<9} {t['id']}  {who}  ({note})")
+    if not args.quiet:
+        print(f"\n{saved} saved to {SNAPSHOTS}. A successor can start from <thread>/HANDOFF.md and transcript.md.")
+
+
+# Services other teams ask for work. A message to or from one is a service request.
+SERVICE_DESKS = ("Feature Request Desk",)
+# How a sideways message is sorted, first match wins. Each rule is shown with the message.
+SIDEWAYS_RULES = [
+    ("relay for the CEO", r"\bthe CEO\b[^.\n]{0,40}?\b(asked|asks|wants|wanted|said|says|told|requested|approved|decided|would like)\b"
+                        r"|\b(at|by) the CEO'?s (request|order|direction|instruction)|\bon the CEO'?s behalf\b|\bfor the CEO\b"),
+    ("handoff", r"\bhand(ed|ing)? ?off\b|\bhandoff\b|\btak(e|es|ing) over\b|\btook over\b|\bsuccessor\b|\bpredecessor\b|HANDOFF\.md"),
+]
+COLLAB_LABELS = ["manager to report", "report to manager", "skip level up", "skip level down", "peer", "across teams",
+                 "from outside the organization", "to outside the organization"]
+SIDEWAYS = ("peer", "across teams")
+
+
+def collab_log(tid):
+    """Messages that agents sent to this thread: (requestId, sender, time ms, text)."""
+    return thread_activity(tid)[0]
+
+
+def thread_activity(tid):
+    """One read of a thread's log: the messages agents sent it, and the start time (ms) of each turn."""
+    out, turns = [], []
+    for e in bb("thread", "log", tid, "--all", "--json", check=False) or []:
+        data = e.get("data") or {}
+        if e.get("type") == "turn/started":
+            turns.append(e.get("createdAt") or 0)
+        if e.get("type") != "client/turn/requested" or not data.get("senderThreadId"):
+            continue
+        text = " ".join(part.get("text", "") for part in data.get("input") or [] if isinstance(part, dict))
+        text = re.sub(r"^\s*\[bb message from thread:[^\]]*\]\s*", "", text)
+        out.append((data.get("requestId") or e.get("id"), data["senderThreadId"], e.get("createdAt") or 0, text))
+    return out, turns
+
+
+# ---- Workload checks: run by `org review` each day, and by `org review --workload` on demand ----
+WORKLOAD_HOURS = 24            # The window for checks 1 to 3. "Idle" means no turn in this window.
+BOTTLENECK_SHARE = 0.5         # 1. Bottleneck: one report got at least this share of what its manager sent to its reports,
+BOTTLENECK_MIN_SENT = 6        #    the manager sent at least this many messages to its reports,
+BOTTLENECK_MIN_IDLE = 2        #    and at least this many of the other reports were idle.
+PILEUP_COUNT = 8               # 2. Pile-up: at least this many messages from one sender to one agent,
+PILEUP_HOURS = 2               #    inside this many hours (looked for in the last WORKLOAD_HOURS).
+IDLE_TEAM_REPORTS = 3          # 3. Idle team: a manager with at least this many reports, all idle,
+IDLE_TEAM_MANAGER_TURNS = 10   #    while the manager itself had at least this many turns.
+LONG_IDLE_DAYS = 3             # 4. Long idle: an active agent with no turn for this many days. A candidate to archive.
+SHARED_FILE_AGENTS = 3         # 5. Shared file: a file changed by at least this many agents,
+SHARED_FILE_DAYS = 7           #    in the last this many days.
+RECORDER_STALE_HOURS = 24      # 7. Stale recorder: its newest file change is older than this.
+HUB_SENT = 20                  # 8. Hub: an agent sent at least this many messages in the last WORKLOAD_HOURS,
+HUB_SKIP_SENT = 5              #    or at least this many to a report of its own report (it goes around the middle manager).
+
+
+def parent_of(tid, by_id):
+    return (by_id.get(tid) or {}).get("parentThreadId")
+
+
+def workload_checks():
+    """The 8 workload checks for right now: [(check, key, text)]. The key stays the same while a problem lasts."""
+    everyone = bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []
+    by_id = {t["id"]: t for t in everyone}
+    profiles = load_profiles()
+    # Hidden threads are short-lived helpers (reviewers, tests). They are left out of every check.
+    active = {t["id"]: t for t in everyone if not t.get("archivedAt") and t.get("visibility") != "hidden"}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        activity = dict(zip(by_id, pool.map(thread_activity, by_id)))
+    now = datetime.now(timezone.utc).timestamp() * 1000
+    hour = 3600 * 1000
+    window = now - WORKLOAD_HOURS * hour
+    last_turn = {tid: max(activity[tid][1], default=0) for tid in by_id}
+    idle = {tid for tid in active if last_turn[tid] < window}
+    reports = {}
+    for tid, t in active.items():
+        if t.get("parentThreadId") in active:
+            reports.setdefault(t["parentThreadId"], []).append(tid)
+    messages, seen = [], set()
+    for receiver, (items, _) in activity.items():
+        for rid, sender, at, _ in items:
+            if rid not in seen:
+                seen.add(rid)
+                messages.append((at, sender, receiver))
+    messages.sort()
+
+    def who(tid):
+        return f"{name_of(tid, profiles, by_id)} ({tid})"
+    out = []
+    # 1. Bottleneck.
+    for mgr, team in reports.items():
+        got = {r: sum(1 for at, s, rcv in messages if at >= window and s == mgr and rcv == r) for r in team}
+        sent = sum(got.values())
+        if sent < BOTTLENECK_MIN_SENT:
+            continue
+        loaded = max(got, key=got.get)
+        others_idle = [r for r in team if r != loaded and r in idle]
+        if got[loaded] >= BOTTLENECK_SHARE * sent and len(others_idle) >= BOTTLENECK_MIN_IDLE:
+            out.append(("bottleneck", f"bottleneck|{mgr}|{loaded}",
+                        f"Bottleneck: {who(mgr)} sent {got[loaded]} of its {sent} messages to its reports in the last {WORKLOAD_HOURS} hours "
+                        f"to {who(loaded)}, while {len(others_idle)} other reports were idle: {', '.join(who(r) for r in others_idle)}"))
+    # 2. Pile-up: one finding per receiver. The CAO's messages to its own reports are its job, so they do not count.
+    cao = cao_thread()
+    by_pair = {}
+    for at, s, rcv in messages:
+        if at >= window and not (s == cao and parent_of(rcv, by_id) == cao):
+            by_pair.setdefault((s, rcv), []).append(at)
+    bursts = {}
+    for (s, rcv), times in by_pair.items():
+        i = 0
+        while i + PILEUP_COUNT - 1 < len(times):
+            if times[i + PILEUP_COUNT - 1] - times[i] <= PILEUP_HOURS * hour:
+                j = i + PILEUP_COUNT - 1
+                while j + 1 < len(times) and times[j + 1] - times[i] <= PILEUP_HOURS * hour:
+                    j += 1
+                bursts.setdefault(rcv, []).append((j - i + 1, s, times[i]))
+                i = j + 1
+            else:
+                i += 1
+    for rcv, found in bursts.items():
+        n, s, start = max(found)
+        senders = {b[1] for b in found}
+        total = sum(b[0] for b in found)
+        out.append(("pile-up", f"pileup|{rcv}",
+                    f"Pile-up: {who(rcv)} got {total} messages in bursts of {PILEUP_COUNT}+ in {PILEUP_HOURS} hours, from {len(senders)} "
+                    f"sender{'s' if len(senders) > 1 else ''} in the last {WORKLOAD_HOURS} hours. Worst: {n} from {who(s)}, "
+                    f"starting {datetime.fromtimestamp(start / 1000).strftime('%m-%d %H:%M')}"))
+    # 3. Idle team.
+    for mgr, team in reports.items():
+        turns = sum(1 for at in activity[mgr][1] if at >= window)
+        if len(team) >= IDLE_TEAM_REPORTS and all(r in idle for r in team) and turns >= IDLE_TEAM_MANAGER_TURNS:
+            out.append(("idle team", f"idleteam|{mgr}",
+                        f"Idle team: {who(mgr)} had {turns} turns in the last {WORKLOAD_HOURS} hours, but none of its {len(team)} reports had a turn. "
+                        f"It does the work itself."))
+    # 4. Long idle.
+    for tid, t in active.items():
+        last = last_turn[tid] or t.get("createdAt") or 0
+        days = (now - last) / (24 * hour)
+        if days >= LONG_IDLE_DAYS:
+            keep = " Its badge says do not archive." if "do not archive" in (profiles.get(tid, {}).get("now") or "").lower() else ""
+            out.append(("long idle", f"longidle|{tid}", f"Long idle: {who(tid)} has had no turn for {int(days)} days. A candidate to archive.{keep}"))
+    # 5 and 7. Shared files and the recorder.
+    db = traces_db()
+    if db is None:
+        out.append(("stale recorder", "recorder|missing", f"Stale recorder: there is no recorder database at {TRACES_DB}. Shared-file checks are blind."))
+    else:
+        since = datetime.fromtimestamp((now - SHARED_FILE_DAYS * 24 * hour) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        files = {}
+        for row in db.execute("select actor_id, path from traces where kind = 'file_change' and path is not null and ts >= ?", (since,)):
+            files.setdefault(row["path"], set()).add(row["actor_id"])
+        home = str(Path.home())
+        for path, agents in sorted(files.items()):
+            if len(agents) >= SHARED_FILE_AGENTS and not (cao in agents and ORG_PATHS.search(path)):
+                out.append(("shared file", f"shared|{path}",
+                            f"Shared file: {len(agents)} agents changed {path.replace(home, '~', 1)} in the last {SHARED_FILE_DAYS} days: "
+                            f"{', '.join(who(a) for a in sorted(agents))}"))
+        newest = db.execute("select max(ts) from traces where kind = 'file_change'").fetchone()[0]
+        age = (now - datetime.fromisoformat(newest.replace("Z", "+00:00")).timestamp() * 1000) / hour if newest else None
+        if age is None or age > RECORDER_STALE_HOURS:
+            when = f"is {int(age)} hours old ({newest[:16].replace('T', ' ')} UTC)" if age is not None else "does not exist"
+            out.append(("stale recorder", "recorder|stale",
+                        f"Stale recorder: the newest file change in the recorder {when}. The shared-file checks are blind."))
+    # 8. Hub. Reported once per agent per day: the date is part of the key.
+    today = datetime.now().strftime("%Y-%m-%d")
+    sent = {}
+    for at, s, rcv in messages:
+        if at >= window and s in active:
+            sent.setdefault(s, []).append(rcv)
+    for s, receivers in sent.items():
+        if len(receivers) >= HUB_SENT:
+            out.append(("hub", f"hub|{s}|{today}", f"Hub: {who(s)} sent {len(receivers)} messages in the last {WORKLOAD_HOURS} hours, "
+                                           f"to {len(set(receivers))} agents. Work may wait on it."))
+        for rcv in sorted(set(receivers)):
+            middle = (active.get(rcv) or {}).get("parentThreadId")
+            if middle in active and active[middle].get("parentThreadId") == s and receivers.count(rcv) >= HUB_SKIP_SENT:
+                out.append(("hub", f"hubskip|{s}|{rcv}|{today}",
+                            f"Hub: {who(s)} sent {receivers.count(rcv)} messages in the last {WORKLOAD_HOURS} hours straight to {who(rcv)}, "
+                            f"a report of its report {who(middle)}"))
+    # 6. Twin jobs.
+    names = {}
+    cfg, marks = load_models(), load_work()
+    for tid in active:
+        if (cfg["work"].get(marks.get(tid, {}).get("work") or "") or {}).get("badge"):
+            continue  # Many threads share a work rule's fixed badge on purpose.
+        name = (profiles.get(tid, {}).get("name") or "").strip()
+        if name:
+            names.setdefault(name.lower(), []).append(tid)
+    for key, tids in sorted(names.items()):
+        if len(tids) >= 2:
+            out.append(("twin jobs", f"twin|{key}|{'|'.join(sorted(tids))}",
+                        f"Twin jobs: {len(tids)} active agents have the badge name {profiles[tids[0]]['name']}: {', '.join(sorted(tids))}"))
+    return out
+
+
+WORKLOAD_ORDER = ["bottleneck", "pile-up", "idle team", "long idle", "shared file", "twin jobs", "stale recorder", "hub"]
+
+
+def print_workload():
+    found = workload_checks()
+    print(f"Workload checks, now ({datetime.now().strftime('%Y-%m-%d %H:%M')}). Nothing is saved.")
+    for n, check in enumerate(WORKLOAD_ORDER, 1):
+        lines = [text for c, _, text in found if c == check]
+        print(f"\n{n}. {check.upper()}: {len(lines) or 'none'}")
+        for text in lines:
+            print(f"   - {text}")
+
+
+def collab_relation(sender, receiver, parent, scope):
+    if sender not in scope:
+        return "from outside the organization"
+    if receiver not in scope:
+        return "to outside the organization"
+    if parent.get(receiver) == sender:
+        return "manager to report"
+    if parent.get(sender) == receiver:
+        return "report to manager"
+
+    def above(tid):
+        seen, cur = [], parent.get(tid)
+        while cur and cur not in seen:
+            seen.append(cur)
+            cur = parent.get(cur)
+        return seen
+    if receiver in above(sender):
+        return "skip level up"
+    if sender in above(receiver):
+        return "skip level down"
+    if parent.get(sender) == parent.get(receiver):
+        return "peer"  # Same manager, or both report to the CEO.
+    return "across teams"
+
+
+def collab_kind(text, sender_name, receiver_name):
+    """The kind of a sideways message, and the rule that chose it."""
+    m = re.search(SIDEWAYS_RULES[0][1], text, re.I)
+    if m:
+        return "relay for the CEO", f'text says "{m.group(0)}"'
+    desk = next((n for n in (sender_name, receiver_name) if n in SERVICE_DESKS), None)
+    if desk:
+        return "service request", f"{'from' if desk == sender_name else 'to'} {desk}"
+    m = re.search(SIDEWAYS_RULES[1][1], text, re.I)
+    if m:
+        return "handoff", f'text says "{m.group(0)}"'
+    return "coordination", "no other rule matched"
+
+
+def cmd_collab(args):
+    """Who talks to whom, which files agents share, and which jobs exist twice. Read only."""
+    everyone = bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []
+    by_id = {t["id"]: t for t in everyone}
+    parent = {t["id"]: t.get("parentThreadId") for t in everyone}
+    profiles = load_profiles()
+    since_ms = (datetime.now(timezone.utc).timestamp() - args.since * 86400) * 1000 if args.since else 0
+    if args.thread:
+        root = resolve(args.thread, everyone)["id"]
+        scope, stack = set(), [root]
+        while stack:  # The thread and everything under it, archived and hidden included.
+            cur = stack.pop()
+            if cur not in scope:
+                scope.add(cur)
+                stack.extend(t for t, p in parent.items() if p == cur)
+        title = f"{name_of(root, profiles, by_id)} and everything under it"
+    else:
+        root, scope = None, {t["id"] for t in everyone if not t.get("archivedAt")}
+        title = "every active agent"
+
+    def who(tid):
+        return f"{name_of(tid, profiles, by_id)} ({tid})"
+
+    # 1. Messages. Each one is in its receiver's log; read every log so messages that leave the scope count too.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        logs = dict(zip(by_id, pool.map(collab_log, by_id)))
+    seen, messages = set(), []
+    for receiver, items in logs.items():
+        for rid, sender, at, text in items:
+            if rid in seen or at < since_ms or (sender not in scope and receiver not in scope):
+                continue
+            seen.add(rid)
+            rel = collab_relation(sender, receiver, parent, scope)
+            msg = {"from": sender, "to": receiver, "at": at, "relation": rel, "text": " ".join(text.split())[:200]}
+            if rel in SIDEWAYS:
+                msg["kind"], msg["rule"] = collab_kind(text, name_of(sender, profiles, by_id), name_of(receiver, profiles, by_id))
+            messages.append(msg)
+    messages.sort(key=lambda m: m["at"])
+    counts = {label: sum(1 for m in messages if m["relation"] == label) for label in COLLAB_LABELS}
+    inside = sum(counts[label] for label in COLLAB_LABELS[:6])
+    pairs = {}
+    for m in messages:
+        pairs[(m["from"], m["to"])] = pairs.get((m["from"], m["to"]), 0) + 1
+
+    # 3. Shared files, from the recorder.
+    files, shared, recorder_to = {}, [], None
+    db = traces_db()
+    if db is not None:
+        since_iso = datetime.fromtimestamp(since_ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") if since_ms else ""
+        for row in db.execute("select actor_id, path, ts from traces where kind = 'file_change' and path is not null and ts >= ?", (since_iso,)):
+            if row["actor_id"] in scope:
+                files.setdefault(row["path"], set()).add(row["actor_id"])
+        recorder_to = db.execute("select max(ts) from traces where kind = 'file_change'").fetchone()[0]
+        shared = sorted(((p, sorted(a)) for p, a in files.items() if len(a) >= 2), key=lambda x: (-len(x[1]), x[0]))
+
+    # 4. Twin jobs: the same badge name on two agents that are active or left within the window.
+    window_ms = since_ms or (datetime.now(timezone.utc).timestamp() - 7 * 86400) * 1000
+    left = {r["id"]: r for r in read_alumni() if r.get("event") in ("archived", "deleted")}
+    names = {}
+    for tid, prof in profiles.items():
+        name = (prof.get("name") or "").strip()
+        t = by_id.get(tid)
+        if not name or (args.thread and tid not in scope):
+            continue
+        if t and not t.get("archivedAt"):
+            state = "active" + (", hidden" if t.get("visibility") == "hidden" else "")
+        else:
+            gone = (t or {}).get("archivedAt") or (left.get(tid) or {}).get("createdAt") or 0
+            if not gone or gone < window_ms:
+                continue
+            state = ("archived " if t else "deleted ") + datetime.fromtimestamp(gone / 1000).strftime("%m-%d")
+        names.setdefault(name.lower(), []).append((tid, name, state))
+    twins = sorted((v for v in names.values() if len(v) >= 2), key=lambda v: (-len(v), v[0][1].lower()))
+
+    if args.json:
+        print(json.dumps({"scope": title, "threads": len(scope), "inside": inside, "counts": counts,
+                          "pairs": [{"from": a, "to": b, "messages": n} for (a, b), n in sorted(pairs.items(), key=lambda kv: -kv[1])],
+                          "sideways": [m for m in messages if m["relation"] in SIDEWAYS],
+                          "messages": messages, "changedFiles": len(files),
+                          "sharedFiles": [{"path": p, "agents": a} for p, a in shared], "recorderUntil": recorder_to,
+                          "twins": [[{"id": t, "name": n, "state": s} for t, n, s in v] for v in twins]}, indent=2))
+        return
+
+    def when(ms):
+        return datetime.fromtimestamp(ms / 1000).strftime("%m-%d %H:%M")
+
+    home = str(Path.home())
+    print(f"Collaboration: {title}, {len(scope)} threads" + (f", last {args.since} days" if args.since else ", all time"))
+    print(f"\n1. WHO TALKS TO WHOM  {inside} messages between agents inside")
+    for label in COLLAB_LABELS:
+        if counts[label]:
+            print(f"   {counts[label]:>4}  {label}")
+    print("   Busiest pairs:")
+    for (a, b), n in sorted(pairs.items(), key=lambda kv: -kv[1])[:8]:
+        print(f"   {n:>4}  {who(a)} -> {who(b)}")
+    side = [m for m in messages if m["relation"] in SIDEWAYS]
+    print(f"\n2. SIDEWAYS TALK  {len(side)} messages between peers or across teams")
+    kinds = {}
+    for m in side:
+        kinds[m["kind"]] = kinds.get(m["kind"], 0) + 1
+    if kinds:
+        print("   " + ", ".join(f"{n} {k}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])))
+    for m in side:
+        print(f"\n   {when(m['at'])}  {who(m['from'])} -> {who(m['to'])}  [{m['relation']}]")
+        print(f"   kind: {m['kind']}  (rule: {m['rule']})")
+        print(f"   \"{m['text']}\"")
+    print(f"\n3. SHARED FILES  {len(shared)} of {len(files)} changed files have 2 or more editors")
+    if db is None:
+        print(f"   No recorder database at {TRACES_DB}.")
+    elif recorder_to:
+        print(f"   The recorder has file changes up to {recorder_to[:16].replace('T', ' ')} UTC.")
+    for p, agents in shared:
+        print(f"   {p.replace(home, '~', 1)}")
+        print(f"      {', '.join(who(a) for a in agents)}")
+    print(f"\n4. TWIN JOBS  {len(twins)} badge names held by 2 or more agents"
+          + ("" if args.since else " (active, or left in the last 7 days)"))
+    for group in twins:
+        print(f"   {group[0][1]}: " + "; ".join(f"{t} ({s})" for t, _, s in group))
+
+
+def name_of(tid, profiles, by_id):
+    if tid not in by_id:
+        return "former agent" if tid.startswith("thr_") else "agent outside bb"
+    return (profiles.get(tid) or {}).get("name") or by_id[tid].get("title") or "untitled thread"
+
+
+def cmd_note(args):
+    """Append a dated note to an agent's personnel file, or print the file."""
+    ref = args.thread
+    tid = ref if ref.startswith("thr_") else resolve(ref, bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or [])["id"]
+    path = PERSONNEL / f"{tid}.md"
+    text = " ".join(args.text).strip()
+    if not text:
+        print(path.read_text() if path.exists() else f"No personnel file for {tid}.")
+        return
+    PERSONNEL.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+    with path.open("a") as fh:
+        if fh.tell() == 0:
+            fh.write(f"# Personnel file: {tid}\n\n")
+        fh.write(f"- {stamp} [{args.kind}] {text}\n")
+    print(f"Noted in {path}")
+
+
+def describe(tree, grants, tid):
+    estaff = tid in grants
+    earned = tree.earned(tid)
+    return {
+        "id": tid,
+        "role": "estaff" if estaff else earned,
+        "earnedRole": earned,
+        "levels": tree.depth(tid),
+        "reports": tree.reports(tid),
+        "candidate": (not estaff) and tree.candidate(tid),
+        "why": grants.get(tid, {}).get("why"),
+    }
+
+
+def cmd_list(args):
+    grants = load()
+    profiles = load_profiles()
+    marks = load_work()
+    all_threads = threads()
+    tree = Tree(all_threads)
+    rows = []
+    for t in all_threads:
+        info = describe(tree, grants, t["id"])
+        if args.role and info["role"] != args.role:
+            continue
+        if args.candidates and not info["candidate"]:
+            continue
+        parent = tree.by_id.get(t.get("parentThreadId") or "", {})
+        info["reportsTo"] = "CEO" if not t.get("parentThreadId") else (parent.get("title") or t["parentThreadId"])
+        info["title"] = t.get("title") or "(untitled)"
+        profile = profiles.get(t["id"], {})
+        info["name"], info["does"], info["now"] = profile.get("name"), profile.get("does"), profile.get("now")
+        info["work"] = marks.get(t["id"], {}).get("work")
+        rows.append(info)
+    rows.sort(key=lambda r: (RANK[r["role"]], -r["reports"], r["title"].lower()))
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("No threads.")
+        return
+    table = []
+    for r in rows:
+        role = ROLES[r["role"]] + (" *" if r["candidate"] else "")
+        reports_to = r["reportsTo"] if len(r["reportsTo"]) <= 28 else r["reportsTo"][:27] + "…"
+        who = r["name"] or r["title"]
+        if r.get("work") and r["work"] != "none":
+            who = f"[{r['work']}] {who}"
+        if r["does"]:
+            who += f" — {r['does']}"
+        table.append((role, r["id"], str(r["reports"]), reports_to, who))
+    head = ("ROLE", "THREAD", "REPORTS", "REPORTS TO", "AGENT")
+    widths = [max(len(h), *(len(row[i]) for row in table)) for i, h in enumerate(head)]
+    widths[-1] = 0
+    print("  ".join(h.ljust(w) for h, w in zip(head, widths)).rstrip())
+    for row in table:
+        print("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip())
+    if any(r["candidate"] for r in rows):
+        print(f"\n* E-staff candidate: its organization is {CANDIDATE_DEPTH}+ levels deep or has {CANDIDATE_REPORTS}+ threads. The CEO decides.")
+    for r in rows:
+        if r["role"] == "estaff" and r["why"]:
+            print(f"\n{r['title']}: {r['why']}")
+    if args.all:
+        db = traces_db()
+        if db is None:
+            print(f"\nNo recorder database at {TRACES_DB}.")
+        else:
+            everyone = {t["id"] for t in bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []}
+            actors = recorded_actors(db)
+            former = [a for a in actors if a["kind"] == "bb_thread" and a["actor_id"] not in everyone]
+            outside = [a for a in actors if a["kind"] not in ("bb_thread", "machine", "shell")]
+            print(f"\nOUTSIDE BB ({len(outside)})  agents that run on this laptop but not in bb, from the recorder")
+            for a in outside:
+                taint = "  TAINTED" if a["tainted"] else ""
+                print(f"  {a['actor_id']:<44} {a['kind']:<13} {a['org_role'] or '-':<9} {a['model'] or '-':<30} {a['n']:>4} traces  last {a['last_seen'][:16]}{taint}")
+            print(f"\nFORMER AGENTS ({len(former)})  deleted from bb; their traces remain in the recorder")
+            for a in former:
+                print(f"  {a['actor_id']:<16} {a['org_role'] or '-':<9} {a['n']:>4} traces  last {a['last_seen'][:16]}  {a['title'] or '(untitled)'}")
+            print("\nAudit any of these with: org audit <id>")
+    gone = [tid for tid in grants if tid not in tree.by_id]
+    if gone:
+        print(f"\n{len(gone)} e-staff grants point to archived or deleted threads. Run `org prune` to remove them.")
+
+
+def cmd_whoami(args):
+    thread_id = args.thread or os.environ.get("BB_THREAD_ID")
+    if not thread_id:
+        die("BB_THREAD_ID is not set. You are not in a bb thread. Pass a thread ID.")
+    grants = load()
+    all_threads = bb("thread", "list", "--limit", "1000", check=False)
+    if all_threads is None:
+        # The bb server is not reachable (a sandbox, for example). The roster
+        # file still tells us about e-staff.
+        if thread_id in grants:
+            info = {"id": thread_id, "role": "estaff", "why": grants[thread_id].get("why")}
+            text = f"{thread_id}  E-staff"
+        else:
+            info = {"id": thread_id, "role": None, "estaff": False}
+            text = (f"{thread_id}  Not e-staff. The bb server is not reachable, so the tree is unknown.\n"
+                    "You are an employee if you have no child threads, a manager if you have child threads,\n"
+                    "and a director if your child threads have their own child threads.")
+        print(json.dumps(info) if args.json else text)
+        return
+    tree = Tree(all_threads)
+    info = describe(tree, grants, thread_id)
+    if args.json:
+        print(json.dumps(info))
+        return
+    line = f"{thread_id}  {ROLES[info['role']]}  ({info['reports']} threads under you, {info['levels']} levels)"
+    kind = load_work().get(thread_id, {}).get("work")
+    if kind and kind != "none":
+        cfg = load_models()
+        if cfg["work"].get(kind):
+            line += f"\nYou do {work_label(cfg, kind)} work. It runs only on {rule_text(cfg['work'][kind])}. Hire for it with --work {kind}."
+    if info["candidate"]:
+        line += "\nYou are at the e-staff point. Only the CEO promotes. Give a clear justification if you think it is right."
+    print(line)
+
+
+def cmd_prune(args):
+    grants = load()
+    live = {t["id"] for t in bb("thread", "list", "--limit", "1000", "--include-archived", "--include-hidden") or []}
+    gone = [tid for tid in grants if tid not in live]
+    for tid in gone:
+        del grants[tid]
+    if gone:
+        save(grants)
+    print(f"Removed {len(gone)} e-staff grants for deleted threads.")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="org", description="The company org chart for bb threads. Employee, manager and director come from the thread tree. Only the CEO grants e-staff.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("list", aliases=["ls"], help="Show every thread with its role")
+    s.add_argument("--role", choices=list(ROLES), help="Show only this role")
+    s.add_argument("--candidates", action="store_true", help="Show only e-staff candidates")
+    s.add_argument("--all", action="store_true", help="Also show agents outside bb and former agents, from the recorder")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("hire", help="Start a new employee thread under a manager thread")
+    s.add_argument("manager", help="The thread the new employee reports to: thread ID, or a part of its title")
+    s.add_argument("task", nargs="+", help="The task for the new employee (its first message)")
+    s.add_argument("--title", help="A name for the new thread")
+    s.add_argument("--provider", help="Agent provider (default: the provider models.json gives an employee)")
+    s.add_argument("--model", help="An explicit model. The thread keeps it (default: the model models.json gives an employee)")
+    s.add_argument("--work", help="Mark the hire for a kind of work with its own model rule (models.json \"work\", e.g. finetune), or none. Required when the task names such work")
+    s.add_argument("--why", help="Why no existing agent can do this work. Required: as much as needed, as little as possible")
+    s.add_argument("--override", help="Hire during a hiring freeze. Give the CEO's approval in their words. Every use is logged")
+    s.set_defaults(fn=cmd_hire)
+
+    s = sub.add_parser("freeze", help="Show, start or lift the CEO's hiring freeze")
+    s.add_argument("action", nargs="?", choices=["status", "on", "off"])
+    s.add_argument("--why", help="The reason, in the CEO's words")
+    s.set_defaults(fn=cmd_freeze)
+
+    s = sub.add_parser("work", help="Mark threads that do work with its own model rule (rules: models.json \"work\")")
+    s.set_defaults(fn=cmd_work, action=None)
+    wsub = s.add_subparsers(dest="action")
+    w = wsub.add_parser("show", help="Show the work rules and every marked thread")
+    w = wsub.add_parser("set", help="Mark a thread. Its model follows the work rule from now on")
+    w.add_argument("thread", help="Thread ID, or a part of the thread title")
+    w.add_argument("kind", help="A kind from models.json \"work\", or none")
+    w.add_argument("--why", help="Why this thread does that work")
+    w = wsub.add_parser("clear", help="Remove a thread's mark. It keeps its current model")
+    w.add_argument("thread", help="Thread ID, or a part of the thread title")
+
+    s = sub.add_parser("model", help="Show or apply the model each role runs on (config: ~/.bb/org/models.json)")
+    s.set_defaults(fn=cmd_model, action=None)
+    msub = s.add_subparsers(dest="action")
+    m = msub.add_parser("show", help="Show the config, each thread's model, and what the next sync does")
+    m = msub.add_parser("sync", help="Put every thread on a model its role allows")
+    m.add_argument("--dry-run", action="store_true", help="Show the changes. Do not make them")
+    m.add_argument("--force", action="store_true", help='Sync once when "auto" is false')
+    m.add_argument("--quiet", action="store_true")
+    m.add_argument("--json", action="store_true")
+    m = msub.add_parser("pin", help="Keep a thread on its model, whatever its role")
+    m.add_argument("thread", help="Thread ID, or a part of the thread title")
+    m.add_argument("--model", help="Set this model first (default: keep the current model)")
+    m.add_argument("--reasoning", help="Reasoning level to set with --model")
+    m = msub.add_parser("unpin", help="Let the config choose a thread's model again")
+    m.add_argument("thread", help="Thread ID, or a part of the thread title")
+
+    s = sub.add_parser("handoff", aliases=["succeed"], help="Hand an agent's job and memory to a successor on another model or harness")
+    s.add_argument("thread", help="The predecessor: thread ID, or a part of its title")
+    s.add_argument("--model", required=True, help="The successor's model")
+    s.add_argument("--provider", help="The successor's harness (default: the predecessor's; then the model changes in place)")
+    s.add_argument("--reasoning", help="The successor's reasoning level")
+    s.add_argument("--new-thread", action="store_true", help="Start a successor even on the same harness")
+    s.add_argument("--permission-mode", choices=["accept-edits", "auto", "full"], help="The successor's permission mode (default: the predecessor's, or the narrowest the harness has)")
+    s.add_argument("--no-interview", action="store_true", help="Skip the predecessor's handoff note")
+    s.add_argument("--tell-reports", action="store_true", help="Tell each report its new manager (one turn each)")
+    s.add_argument("--timeout", default="30m", help="How long the exit interview may take (default 30m)")
+    s.add_argument("--dry-run", action="store_true", help="Show the plan. Change nothing")
+    s.set_defaults(fn=cmd_succeed)
+
+    s = sub.add_parser("promote", help="Grant a thread e-staff (needs --why)")
+    s.add_argument("thread", help="Thread ID, or a part of the thread title")
+    s.add_argument("--why", help="The justification: why this is one of the most important initiatives")
+    s.add_argument("--tell", action="store_true", help="Send the thread a notice (this starts a turn)")
+    s.set_defaults(fn=cmd_promote)
+
+    s = sub.add_parser("demote", help="Remove a thread's e-staff grant; its role goes back to what its tree gives it")
+    s.add_argument("thread", help="Thread ID, or a part of the thread title")
+    s.add_argument("--tell", action="store_true", help="Send the thread a notice (this starts a turn)")
+    s.set_defaults(fn=cmd_demote)
+
+    s = sub.add_parser("profile", help="Show or set what the badge says about an agent")
+    s.add_argument("thread", nargs="?", help="Thread ID, or a part of the thread title (default: BB_THREAD_ID)")
+    s.add_argument("--name", help="A short name for the agent, like a job title (32 characters)")
+    s.add_argument("--does", help="One sentence: what this agent does (140 characters)")
+    s.add_argument("--now", help="What the agent works on now (140 characters)")
+    s.add_argument("--unpin", action="append", choices=["name", "does"], help="Let the agent change this field again")
+    s.add_argument("--by", choices=["ceo", "cao", "agent"], default="ceo", help=argparse.SUPPRESS)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_profile)
+
+    s = sub.add_parser("onboard", help="List the agents that have no job title yet (for the Chief Agent Officer)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_onboard)
+
+    s = sub.add_parser("audit", help="Scan an agent's event log for failed turns and actions worth reading")
+    s.add_argument("thread", help="Thread ID, or a part of the thread title")
+    s.add_argument("--after-seq", type=int, default=0, help="Start after this event sequence")
+    s.add_argument("--pages", type=int, default=80, help="How many pages of 100 events to scan (default 80)")
+    s.add_argument("--all", action="store_true", help="Print every flagged action")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_audit)
+
+    s = sub.add_parser("note", help="Add a note to an agent's personnel file, or print the file")
+    s.add_argument("thread", help="Thread ID, or a part of the thread title")
+    s.add_argument("text", nargs="*", help="The note. Leave it out to print the file")
+    s.add_argument("--kind", choices=["note", "praise", "concern", "violation", "title"], default="note")
+    s.set_defaults(fn=cmd_note)
+
+    s = sub.add_parser("alumni", help="Show former agents and what remains of each")
+    s.add_argument("--all", action="store_true", help="Include agents that came back")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_alumni)
+
+    s = sub.add_parser("memory", help="Audit what agents remember on disk")
+    s.add_argument("thread", nargs="?", help="Thread ID, or a part of the thread title (default: every agent)")
+    s.add_argument("--files", action="store_true", help="List every file, not only the flags")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_memory)
+
+    s = sub.add_parser("snapshot", help="Save a standing dossier of an agent, or of every agent, for a successor")
+    s.add_argument("thread", nargs="?", help="Thread ID, or a part of the thread title (default: every active agent)")
+    s.add_argument("--quiet", action="store_true", help="Print nothing (for the daily automation)")
+    s.set_defaults(fn=cmd_snapshot)
+
+    s = sub.add_parser("review", help="Check every agent since the last review; print only new findings")
+    s.add_argument("--notify", action="store_true", help="Send the findings to the Chief Agent Officer")
+    s.add_argument("--workload", action="store_true", help="Print the 8 workload checks for right now. Saves nothing")
+    s.set_defaults(fn=cmd_review)
+
+    s = sub.add_parser("_depart", help=argparse.SUPPRESS)
+    s.add_argument("event", choices=["archived", "deleted", "returned"])
+    s.add_argument("thread_json")
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_depart)
+
+    s = sub.add_parser("collab", help="Show who talks to whom, the files agents share, and twin jobs (read only)")
+    s.add_argument("thread", nargs="?", help="Cover this thread and everything under it (default: every active thread)")
+    s.add_argument("--since", type=float, help="Only the last N days (default: all time)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_collab)
+
+    s = sub.add_parser("whoami", help="Print the role of the current thread")
+    s.add_argument("thread", nargs="?", help="Thread ID (default: BB_THREAD_ID)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_whoami)
+
+    s = sub.add_parser("prune", help="Remove e-staff grants for deleted threads")
+    s.set_defaults(fn=cmd_prune)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

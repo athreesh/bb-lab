@@ -1,0 +1,16 @@
+{
+  "auto": false,
+  "roles": {
+    "estaff": [{ "provider": "claude-code", "model": "your-strongest-model" }],
+    "director": [{ "provider": "claude-code", "model": "your-strongest-model" }],
+    "manager": [{ "provider": "claude-code", "model": "your-default-model" }],
+    "employee": [{ "provider": "claude-code", "model": "your-default-model" }]
+  },
+  "work": {
+    "finetune": {
+      "label": "Finetune",
+      "only": [{ "provider": "codex", "model": "your-finetune-model" }],
+      "rule": "Why this kind of work runs only on this model."
+    }
+  }
+}

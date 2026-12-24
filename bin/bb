@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# bb CLI shim. Forwards every call to the real bb CLI from the bb-app npx install.
+# It never opens a window. To open the bb IDE, run bb-ide (or use the app launcher).
+
+real="${BB_CLI:-}"
+if [ -z "$real" ] || [ ! -x "$real" ]; then
+  # Newest bb-app install in the npx cache (the hash dir changes when bb-app updates).
+  real=$(ls -t "$HOME"/.npm/_npx/*/node_modules/bb-app/host-daemon/dist/bb 2>/dev/null | head -1)
+fi
+
+if [ -z "$real" ] || [ ! -x "$real" ]; then
+  echo "bb: CLI not found. Start bb once with bb-ide (it installs bb-app via npx)." >&2
+  exit 127
+fi
+
+exec "$real" "$@"
